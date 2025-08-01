@@ -656,6 +656,169 @@ const createChangeOrderItemsTable = async () => {
   }
 };
 
+const createTechnicianSchedulesTable = async () => {
+    try {
+        const query = `
+            CREATE TABLE IF NOT EXISTS technician_schedules (
+                id SERIAL PRIMARY KEY,
+                project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                technician_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                scheduled_date DATE NOT NULL,
+                start_time TIME,
+                end_time TIME,
+                notes TEXT,
+                status VARCHAR(20) DEFAULT 'scheduled' CHECK (status IN ('scheduled', 'in_progress', 'completed', 'cancelled')),
+                created_by INTEGER NOT NULL REFERENCES users(id),
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(technician_id, scheduled_date, start_time)
+            )
+        `;
+        await pool.query(query);
+        console.log('✅ Technician schedules table created/verified');
+    } catch (error) {
+        console.error('❌ Error creating technician schedules table:', error);
+    }
+};
+
+const createProjectCommentsTable = async () => {
+    try {
+        console.log('Creating project_comments table...');
+        
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS project_comments (
+                id SERIAL PRIMARY KEY,
+                project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                content TEXT NOT NULL,
+                mentions INTEGER[] DEFAULT '{}', -- Array of mentioned user IDs
+                parent_id INTEGER REFERENCES project_comments(id) ON DELETE CASCADE, -- For replies
+                is_edited BOOLEAN DEFAULT FALSE,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        `);
+
+        // Create indexes for better performance
+        await pool.query(`
+            CREATE INDEX IF NOT EXISTS idx_project_comments_project_id ON project_comments(project_id);
+        `);
+        
+        await pool.query(`
+            CREATE INDEX IF NOT EXISTS idx_project_comments_user_id ON project_comments(user_id);
+        `);
+
+        await pool.query(`
+            CREATE INDEX IF NOT EXISTS idx_project_comments_parent_id ON project_comments(parent_id);
+        `);
+
+        await pool.query(`
+            CREATE INDEX IF NOT EXISTS idx_project_comments_created_at ON project_comments(created_at DESC);
+        `);
+
+        console.log('✅ project_comments table created successfully');
+    } catch (error) {
+        console.error('❌ Error creating project_comments table:', error);
+    }
+};
+
+const createRfisTable = async () => {
+    try {
+        console.log('Creating rfis table...');
+        
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS rfis (
+                id SERIAL PRIMARY KEY,
+                project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+                contact_id INTEGER NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+                sent_by INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                subject VARCHAR(200) NOT NULL,
+                message TEXT NOT NULL,
+                priority VARCHAR(10) DEFAULT 'medium' CHECK (priority IN ('low', 'medium', 'high')),
+                response_needed_by TIMESTAMP WITH TIME ZONE,
+                status VARCHAR(20) DEFAULT 'draft' CHECK (status IN ('draft', 'sent', 'responded', 'closed', 'failed')),
+                sent_at TIMESTAMP WITH TIME ZONE,
+                error_message TEXT,
+                created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+                updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+            )
+        `);
+
+        // Create indexes for better performance
+        await pool.query(`
+            CREATE INDEX IF NOT EXISTS idx_rfis_project_id ON rfis(project_id);
+        `);
+        
+        await pool.query(`
+            CREATE INDEX IF NOT EXISTS idx_rfis_customer_id ON rfis(customer_id);
+        `);
+
+        await pool.query(`
+            CREATE INDEX IF NOT EXISTS idx_rfis_contact_id ON rfis(contact_id);
+        `);
+
+        await pool.query(`
+            CREATE INDEX IF NOT EXISTS idx_rfis_sent_by ON rfis(sent_by);
+        `);
+
+        await pool.query(`
+            CREATE INDEX IF NOT EXISTS idx_rfis_status ON rfis(status);
+        `);
+
+        await pool.query(`
+            CREATE INDEX IF NOT EXISTS idx_rfis_created_at ON rfis(created_at);
+        `);
+
+        console.log('✅ rfis table created successfully');
+    } catch (error) {
+        console.error('❌ Error creating rfis table:', error);
+    }
+};
+
+// Create company_profiles table
+const createCompanyProfilesTable = async () => {
+  try {
+    console.log('Creating company_profiles table...');
+    
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS company_profiles (
+        id SERIAL PRIMARY KEY,
+        company_name VARCHAR(255) NOT NULL,
+        logo_path VARCHAR(500),
+        logo_url VARCHAR(500),
+        address VARCHAR(500),
+        city VARCHAR(100),
+        state VARCHAR(100),
+        postal_code VARCHAR(20),
+        country VARCHAR(100),
+        phone VARCHAR(50),
+        email VARCHAR(255),
+        website VARCHAR(255),
+        tax_id VARCHAR(100),
+        footer_text TEXT,
+        created_by INTEGER REFERENCES users(id),
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+        updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+      )
+    `);
+    
+    // Insert default company profile if none exists
+    const checkDefault = await pool.query('SELECT COUNT(*) FROM company_profiles');
+    if (parseInt(checkDefault.rows[0].count) === 0) {
+      await pool.query(`
+        INSERT INTO company_profiles (company_name, footer_text)
+        VALUES ('AmpTrack', 'Thank you for your business!')
+      `);
+      console.log('✅ Default company profile created');
+    }
+    
+    console.log('✅ company_profiles table created successfully');
+  } catch (error) {
+    console.error('❌ Error creating company_profiles table:', error);
+  }
+};
+
 const updateDatabase = async () => {
   try {
     console.log('Starting database update...');
@@ -683,6 +846,10 @@ const updateDatabase = async () => {
     await updateProjectPermitFields();
     await createChangeOrdersTable();
     await createChangeOrderItemsTable();
+    await createTechnicianSchedulesTable();
+    await createProjectCommentsTable();
+    await createRfisTable();
+    await createCompanyProfilesTable();
     
     console.log('Database update completed successfully');
     process.exit(0);

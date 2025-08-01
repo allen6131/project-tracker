@@ -94,6 +94,9 @@ app.use('/api/catalog-materials', require('./routes/catalog-materials'));
 app.use('/api/services', require('./routes/services'));
 app.use('/api/rfi', require('./routes/rfi'));
 app.use('/api/change-orders', require('./routes/change-orders'));
+app.use('/api/schedules', require('./routes/schedules'));
+app.use('/api/project-comments', require('./routes/project-comments'));
+app.use('/api/company-profile', require('./routes/company-profile'));
 app.use('/api', require('./routes/todos'));
 
 // Root landing page

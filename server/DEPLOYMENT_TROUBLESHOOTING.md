@@ -1,193 +1,245 @@
 # Deployment Troubleshooting Guide
 
-This guide helps diagnose and fix common deployment issues with the AmpTrack backend.
+This guide covers common deployment issues and their solutions.
 
-## Quick Diagnosis
+## Common Issues
 
-Run the configuration check script to quickly identify issues:
-
-```bash
-npm run check-config
-```
-
-This will show you exactly what's missing or misconfigured.
-
-## Common Deployment Issues
-
-### 1. Database Connection Failures
+### 1. Database Connection Errors
 
 **Symptoms:**
-- Server crashes on startup
-- "Error connecting to the database" messages
-- Process exits with code 1
+- "Connection refused" errors
+- "Authentication failed" errors
+- "Database does not exist" errors
 
 **Solutions:**
-- Ensure `DATABASE_URL` environment variable is set
-- For Neon/PostgreSQL: `postgresql://username:password@host:port/database?sslmode=require`
-- Check if database is accessible from deployment environment
-- Verify SSL settings for production databases
 
-### 2. JWT Authentication Issues
+1. **Check DATABASE_URL format:**
+   ```
+   postgresql://username:password@host:port/database?sslmode=require
+   ```
+
+2. **For Neon databases, ensure SSL is enabled:**
+   ```javascript
+   // config.js
+   DATABASE_URL: 'postgresql://username:password@ep-xxx.us-east-1.aws.neon.tech/dbname?sslmode=require'
+   ```
+
+3. **Run database initialization:**
+   ```bash
+   cd server
+   npm run init-db
+   npm run update-db
+   ```
+
+### 2. Email Service Not Working
 
 **Symptoms:**
-- "Token verification failed" errors
-- Authentication not working
-- Server crashes on login attempts
+- "Email service not configured" errors
+- Emails not being sent
+- "Invalid API Key" errors
 
 **Solutions:**
-- Set `JWT_SECRET` environment variable to a strong secret
-- Ensure `JWT_EXPIRES_IN` is configured (default: '7d')
-- Use a long, random string for production
 
-### 3. Email Service Disabled
+1. **Verify SendGrid configuration:**
+   - Ensure SENDGRID_API_KEY is set correctly
+   - API key should start with "SG."
+   - Check that sender email is verified in SendGrid
 
-**Symptoms:**
-- "Email service not available" messages
-- Welcome emails not sent
-- Password reset emails not working
+2. **Test email configuration:**
+   ```javascript
+   // In server/config.js or environment variables
+   SENDGRID_API_KEY: 'SG.your-actual-api-key-here',
+   FROM_EMAIL: 'verified-email@yourdomain.com',
+   FROM_NAME: 'Your Company Name'
+   ```
 
-**Expected Behavior:**
-- Server runs normally but email features are disabled
-- Users still get created but no welcome emails
-- Password resets work but no emails are sent
+3. **Common SendGrid errors:**
+   - "The from address does not match" - Verify sender in SendGrid dashboard
+   - "Unauthorized" - Check API key permissions
+   - "Rate limit exceeded" - Check your SendGrid plan limits
 
-**To Enable:**
-- Configure AWS SES credentials
-- Set `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`
-- Set `FROM_EMAIL` for sending emails
-
-### 4. Payment Processing Disabled
+### 3. File Upload Issues
 
 **Symptoms:**
-- "Payment processing is currently unavailable" errors
-- Stripe features not working
-
-**Expected Behavior:**
-- Server runs normally but payment features return 503 errors
-- Invoice creation works but payment processing is disabled
-
-**To Enable:**
-- Configure Stripe API keys
-- Set `STRIPE_SECRET_KEY`, `STRIPE_PUBLISHABLE_KEY`
-- Set `STRIPE_WEBHOOK_SECRET` for webhooks
-
-### 5. Port Configuration Issues
-
-**Symptoms:**
-- "Port already in use" errors
-- Server won't start
+- "ENOENT: no such file or directory" errors
+- Files not uploading
+- "Permission denied" errors
 
 **Solutions:**
-- Set `PORT` environment variable
-- Default port is 6000 if not specified
-- Ensure port is available and not blocked
 
-## Environment Variables
+1. **Create upload directories:**
+   ```bash
+   mkdir -p uploads/{estimates,invoices,change-orders,logos,project-files}
+   chmod -R 755 uploads
+   ```
 
-### Required (Server won't start without these):
+2. **Check disk space:**
+   ```bash
+   df -h
+   ```
+
+3. **For Heroku deployments:**
+   - Files are ephemeral and will be lost on restart
+   - Consider using cloud storage (AWS S3, Cloudinary)
+
+### 4. JWT/Authentication Issues
+
+**Symptoms:**
+- "Invalid token" errors
+- Users getting logged out frequently
+- "jwt malformed" errors
+
+**Solutions:**
+
+1. **Ensure JWT_SECRET is set:**
+   ```javascript
+   JWT_SECRET: process.env.JWT_SECRET || 'your-secure-secret-key'
+   ```
+
+2. **Check token expiry:**
+   ```javascript
+   JWT_EXPIRES_IN: '7d' // Adjust as needed
+   ```
+
+### 5. Environment Variables Not Loading
+
+**Symptoms:**
+- Configuration values are undefined
+- Services not initializing properly
+
+**Solutions:**
+
+1. **For local development:**
+   ```bash
+   # Create .env file in server directory
+   cp config.example.js config.js
+   # Edit config.js with your values
+   ```
+
+2. **For production (Heroku/Railway/Render):**
+   ```bash
+   # Set environment variables in platform dashboard or CLI
+   # Example for Heroku:
+   heroku config:set SENDGRID_API_KEY=SG.your-api-key
+   heroku config:set FROM_EMAIL=noreply@yourdomain.com
+   ```
+
+### 6. Deployment Platform Specific
+
+#### Heroku
+
+1. **Add buildpacks:**
+   ```bash
+   heroku buildpacks:add --index 1 https://github.com/jontewks/puppeteer-heroku-buildpack
+   heroku buildpacks:add heroku/nodejs
+   ```
+
+2. **Set environment variables:**
+   ```bash
+   heroku config:set NODE_ENV=production
+   heroku config:set DATABASE_URL=your-database-url
+   heroku config:set SENDGRID_API_KEY=SG.your-api-key
+   ```
+
+#### Railway/Render
+
+1. **Environment variables in dashboard**
+2. **Build command:** `npm install`
+3. **Start command:** `npm start`
+
+## Essential Environment Variables
+
 ```bash
-DATABASE_URL=postgresql://user:pass@host:port/dbname?sslmode=require
-JWT_SECRET=your-super-secret-jwt-key
-```
+# Required
+DATABASE_URL=postgresql://...
+JWT_SECRET=your-secure-secret
 
-### Optional (Features disabled if missing):
-```bash
-# Email Service (AWS SES)
-AWS_ACCESS_KEY_ID=your-aws-access-key
-AWS_SECRET_ACCESS_KEY=your-aws-secret-key
-AWS_REGION=us-east-1
+# Email Service (SendGrid)
+SENDGRID_API_KEY=SG.your-api-key
 FROM_EMAIL=noreply@yourdomain.com
+FROM_NAME=Your Company Name
 
-# Payment Processing (Stripe)
-STRIPE_SECRET_KEY=sk_live_or_test_key
-STRIPE_PUBLISHABLE_KEY=pk_live_or_test_key
-STRIPE_WEBHOOK_SECRET=whsec_webhook_secret
-
-# Other
+# Optional but recommended
+CLIENT_URL=https://your-frontend-url.com
 NODE_ENV=production
-CLIENT_URL=https://yourdomain.com
 PORT=6000
+
+# Payment Processing (if using)
+STRIPE_SECRET_KEY=sk_live_...
+STRIPE_PUBLISHABLE_KEY=pk_live_...
+STRIPE_WEBHOOK_SECRET=whsec_...
 ```
 
-## Configuration Methods
+## Debugging Steps
 
-### Method 1: Environment Variables (Recommended for deployment)
-Set environment variables in your deployment platform.
+1. **Check logs:**
+   ```bash
+   # Heroku
+   heroku logs --tail
+   
+   # Local
+   npm run dev
+   ```
 
-### Method 2: Config File (For local development)
-Create `server/config.js`:
-```javascript
-module.exports = {
-  PORT: process.env.PORT || 6000,
-  DATABASE_URL: process.env.DATABASE_URL,
-  JWT_SECRET: process.env.JWT_SECRET,
-  NODE_ENV: process.env.NODE_ENV || 'production',
-  
-  // Optional services
-  AWS_REGION: process.env.AWS_REGION,
-  AWS_ACCESS_KEY_ID: process.env.AWS_ACCESS_KEY_ID,
-  AWS_SECRET_ACCESS_KEY: process.env.AWS_SECRET_ACCESS_KEY,
-  FROM_EMAIL: process.env.FROM_EMAIL,
-  
-  STRIPE_SECRET_KEY: process.env.STRIPE_SECRET_KEY,
-  STRIPE_PUBLISHABLE_KEY: process.env.STRIPE_PUBLISHABLE_KEY,
-  STRIPE_WEBHOOK_SECRET: process.env.STRIPE_WEBHOOK_SECRET,
-  
-  CLIENT_URL: process.env.CLIENT_URL,
-};
-```
+2. **Test database connection:**
+   ```javascript
+   // Add to server/index.js temporarily
+   app.get('/test-db', async (req, res) => {
+     try {
+       const result = await app.locals.db.query('SELECT NOW()');
+       res.json({ success: true, time: result.rows[0].now });
+     } catch (error) {
+       res.json({ success: false, error: error.message });
+     }
+   });
+   ```
 
-## Graceful Degradation
+3. **Test email service:**
+   ```javascript
+   // Add to a test route
+   const { EmailService } = require('./services/emailService');
+   
+   app.get('/test-email', async (req, res) => {
+     if (!EmailService.isAvailable()) {
+       return res.json({ success: false, error: 'Email service not configured' });
+     }
+     
+     try {
+       await EmailService.sendEmail({
+         to: 'test@example.com',
+         subject: 'Test Email',
+         htmlBody: '<h1>Test</h1><p>This is a test email.</p>'
+       });
+       res.json({ success: true });
+     } catch (error) {
+       res.json({ success: false, error: error.message });
+     }
+   });
+   ```
 
-The application is designed to start and run even when optional services are not configured:
+## Missing Server-Side Endpoints
 
-- **Email Service Unavailable**: Server runs, but email features return appropriate error messages
-- **Payment Service Unavailable**: Server runs, but payment endpoints return 503 status codes
-- **Database Unavailable**: Server will not start (this is intentional for data integrity)
+### Invoice Email Functionality
+The client-side now supports sending invoice emails with preview functionality, but the server-side endpoint needs to be implemented:
 
-## Logs and Debugging
-
-The server logs helpful information on startup:
-```
-Server running on port 6000
-Environment: production
-Database configured: true
-Email service available: false
-Payment service available: true
-```
-
-This tells you immediately which services are working.
-
-## Testing Deployment
-
-1. Run configuration check: `npm run check-config`
-2. Test database connection: Try starting the server
-3. Test API endpoints: Check `/api/health` endpoint
-4. Verify feature availability in logs
-
-## Common Platform-Specific Issues
-
-### Vercel
-- Set environment variables in Vercel dashboard
-- Ensure `NODE_ENV=production`
-- Database must be accessible from Vercel's IP ranges
-
-### Heroku
-- Use Heroku Config Vars for environment variables
-- Port is automatically set by Heroku
-- Add PostgreSQL addon or use external database
-
-### Railway/Render
-- Set environment variables in project settings
-- Ensure proper database connection strings
-- Check service region compatibility
+**Endpoint needed:** `POST /api/invoices/:id/send-email`
+- Should accept: `{ recipient_email: string, sender_name: string }`
+- Should send email with invoice PDF attachment
+- Should return: `{ message: string }`
+- Should be similar to the existing estimate email endpoint
 
 ## Getting Help
 
-If you're still experiencing issues:
+1. **Check error logs** - Most issues are clearly logged
+2. **Verify all environment variables** are set correctly
+3. **Test services individually** to isolate issues
+4. **Review platform-specific documentation**
+5. **Check service dashboards** (SendGrid, Stripe, etc.)
 
-1. Run `npm run check-config` and share the output
-2. Check server logs for specific error messages
-3. Verify all required environment variables are set
-4. Test database connectivity separately
-5. Check if services are accessible from deployment environment 
+## Common Fixes Summary
+
+- **Database**: Ensure SSL mode, correct credentials, run migrations
+- **Email**: Verify SendGrid API key and sender authentication
+- **Files**: Create upload directories, check permissions
+- **Auth**: Set JWT_SECRET, check token expiry
+- **Environment**: Use config.js locally, set env vars in production 

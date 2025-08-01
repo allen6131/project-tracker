@@ -17,7 +17,7 @@ A comprehensive project management system designed specifically for electrical c
 - **Estimate-to-Project**: Convert approved estimates into projects with one click
 - **Estimate-to-Invoice**: Create invoices directly from approved estimates
 
-### Email Integration (AWS SES)
+### Email Integration (SendGrid)
 - **Estimate Emails**: Send professional estimates directly to customers via email
 - **Welcome Emails**: Automated welcome emails for new users
 - **Password Reset**: Secure password reset functionality via email
@@ -34,9 +34,11 @@ A comprehensive project management system designed specifically for electrical c
 - **Node.js** with Express.js
 - **PostgreSQL** database
 - **JWT** authentication
-- **AWS SES** for email services
-- **Multer** for file uploads
 - **bcryptjs** for password hashing
+- **Puppeteer** for PDF generation
+- **SendGrid** for email services
+- **Stripe** for payment processing
+- **Multer** for file uploads
 
 ### Frontend
 - **React** with TypeScript
@@ -89,27 +91,21 @@ npm start
 - Password: `admin123`
 - **⚠️ Change password immediately after first login!**
 
-## 📧 Email Setup (AWS SES)
+## 📧 Email Setup (SendGrid)
 
-The application includes comprehensive email functionality. See [AWS_SES_SETUP.md](server/AWS_SES_SETUP.md) for detailed configuration instructions.
-
-### Quick Email Setup
-1. Create AWS account and set up SES
-2. Verify your domain or email address
-3. Create IAM user with SES permissions
-4. Update configuration:
+1. Create a [SendGrid account](https://sendgrid.com/)
+2. Generate an API key
+3. Verify your sender email or domain
+4. Update `server/config.js`:
 
 ```javascript
-// config.js
-module.exports = {
-  // ... other config
-  AWS_REGION: 'us-east-1',
-  AWS_ACCESS_KEY_ID: 'your-access-key',
-  AWS_SECRET_ACCESS_KEY: 'your-secret-key',
-  FROM_EMAIL: 'noreply@yourdomain.com',
-  CLIENT_URL: 'https://yourdomain.com',
-};
+// SendGrid Configuration
+SENDGRID_API_KEY: 'SG.your-api-key',
+FROM_EMAIL: 'noreply@yourdomain.com',
+FROM_NAME: 'Your Company Name',
 ```
+
+For detailed setup instructions, see [server/SENDGRID_SETUP.md](server/SENDGRID_SETUP.md).
 
 ## 📊 Database Schema
 
@@ -154,34 +150,43 @@ module.exports = {
 ## 🚀 Deployment
 
 ### Environment Variables
+
+Create a `.env` file in the project root:
+
 ```bash
 # Database
-DATABASE_URL=postgresql://user:pass@host:5432/dbname
+DATABASE_URL=your-database-url
 
 # JWT
-JWT_SECRET=your-jwt-secret-key
+JWT_SECRET=your-jwt-secret
 JWT_EXPIRES_IN=7d
 
-# AWS SES
-AWS_REGION=us-east-1
-AWS_ACCESS_KEY_ID=your-key
-AWS_SECRET_ACCESS_KEY=your-secret
+# SendGrid
+SENDGRID_API_KEY=SG.your-sendgrid-api-key
 FROM_EMAIL=noreply@yourdomain.com
+FROM_NAME=Your Company Name
 
-# URLs
-CLIENT_URL=https://yourdomain.com
-PORT=6000
-NODE_ENV=production
+# Stripe
+STRIPE_SECRET_KEY=sk_test_your-key
+STRIPE_PUBLISHABLE_KEY=pk_test_your-key
+STRIPE_WEBHOOK_SECRET=whsec_your-secret
+
+# Client URL
+CLIENT_URL=http://localhost:3000
 ```
 
-### Production Checklist
-- [ ] Set up production database
-- [ ] Configure AWS SES with verified domain
-- [ ] Update JWT secret
-- [ ] Set up HTTPS
-- [ ] Configure CORS for production domain
-- [ ] Set up monitoring and logging
-- [ ] Backup strategy for database
+## 📋 Deployment Checklist
+
+- [ ] Configure database connection (Neon)
+- [ ] Set secure JWT secret
+- [ ] Configure SendGrid with API key
+- [ ] Verify sender email in SendGrid
+- [ ] Set up Stripe keys
+- [ ] Configure environment variables
+- [ ] Set up file upload directory
+- [ ] Run database migrations
+- [ ] Test email functionality
+- [ ] Test payment processing
 
 ## 🧪 Testing
 

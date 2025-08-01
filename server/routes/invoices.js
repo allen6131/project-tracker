@@ -1,6 +1,9 @@
 const express = require('express');
 const { body, validationResult } = require('express-validator');
 const { authenticateToken, requireAdmin, requireActive } = require('../middleware/auth');
+const PDFService = require('../services/pdfService');
+const path = require('path');
+const fs = require('fs');
 
 const router = express.Router();
 
@@ -228,6 +231,32 @@ router.post('/', [
     // Get the created invoice with items
     const fullInvoice = await getInvoiceWithItems(req.app.locals.db, invoiceId);
 
+    // Generate PDF after creating invoice
+    try {
+      const pdfBuffer = await PDFService.generateInvoicePDF(fullInvoice, req.app.locals.db);
+      
+      // Create invoices directory if it doesn't exist
+      const invoicesDir = path.join('uploads/invoices/');
+      if (!fs.existsSync(invoicesDir)) {
+        fs.mkdirSync(invoicesDir, { recursive: true });
+      }
+      
+      // Save PDF to invoices directory
+      const pdfPath = path.join(invoicesDir, `invoice-${fullInvoice.id}.pdf`);
+      fs.writeFileSync(pdfPath, pdfBuffer);
+      
+      // Update invoice with PDF path
+      await req.app.locals.db.query(
+        'UPDATE invoices SET pdf_path = $1 WHERE id = $2',
+        [pdfPath, fullInvoice.id]
+      );
+      
+      fullInvoice.pdf_path = pdfPath;
+    } catch (pdfError) {
+      console.error('Failed to generate PDF for invoice:', pdfError);
+      // Continue without PDF - don't fail the entire operation
+    }
+
     res.status(201).json({
       message: 'Invoice created successfully',
       invoice: fullInvoice
@@ -247,14 +276,24 @@ router.post('/from-estimate/:estimateId', [
     .isLength({ min: 1, max: 255 })
     .withMessage('Title must be between 1 and 255 characters'),
   body('due_date')
-    .optional()
+    .optional({ values: 'falsy' })
     .isISO8601()
-    .toDate()
-    .withMessage('Due date must be a valid date')
+    .withMessage('Due date must be a valid date (YYYY-MM-DD format)'),
+  body('percentage')
+    .optional()
+    .isFloat({ min: 0.01, max: 100 })
+    .withMessage('Percentage must be between 0.01 and 100'),
+  body('amount')
+    .optional()
+    .isFloat({ min: 0 })
+    .withMessage('Amount must be a positive number')
 ], async (req, res) => {
   try {
+    console.log('Creating invoice from estimate - Request body:', req.body);
+    
     const errors = validationResult(req);
     if (!errors.isEmpty()) {
+      console.error('Validation errors:', errors.array());
       return res.status(400).json({
         message: 'Validation failed',
         errors: errors.array()
@@ -262,67 +301,137 @@ router.post('/from-estimate/:estimateId', [
     }
 
     const estimateId = parseInt(req.params.estimateId);
-    const { title, due_date } = req.body;
+    const { title, due_date, percentage, amount } = req.body;
     
     if (isNaN(estimateId)) {
       return res.status(400).json({ message: 'Invalid estimate ID' });
     }
 
-    // Get estimate with items
-    const estimate = await req.app.locals.db.query(
-      `SELECT e.*, ei.description as item_description, ei.quantity, ei.unit_price, ei.total_price
+    // Get estimate details
+    const estimateResult = await req.app.locals.db.query(
+      `SELECT e.*, p.name as project_name, p.customer_id as project_customer_id,
+              c.name as customer_name, c.email as customer_email, 
+              c.phone as customer_phone, c.address as customer_address
        FROM estimates e
-       LEFT JOIN estimate_items ei ON e.id = ei.estimate_id
-       WHERE e.id = $1 AND e.status = 'approved'`,
+       LEFT JOIN projects p ON e.project_id = p.id
+       LEFT JOIN customers c ON p.customer_id = c.id
+       WHERE e.id = $1`,
       [estimateId]
     );
 
-    if (estimate.rows.length === 0) {
-      return res.status(400).json({ message: 'Estimate not found or not approved' });
+    if (estimateResult.rows.length === 0) {
+      return res.status(404).json({ message: 'Estimate not found' });
     }
 
-    const estimateData = estimate.rows[0];
+    const estimate = estimateResult.rows[0];
+    
+    // Check if estimate is approved - but provide better error message
+    if (estimate.status !== 'approved') {
+      return res.status(400).json({ 
+        message: `Cannot create invoice from estimate with status "${estimate.status}". Only approved estimates can be converted to invoices.`,
+        estimate_status: estimate.status 
+      });
+    }
     const invoiceNumber = await generateInvoiceNumber(req.app.locals.db);
 
-    // Create invoice
+    // Calculate invoice amount based on percentage if provided, otherwise use full estimate amount
+    let invoiceAmount = parseFloat(estimate.total_amount);
+    let invoiceTitle = title || estimate.title;
+    
+    if (percentage && amount) {
+      // Use the calculated amount from frontend
+      invoiceAmount = parseFloat(amount);
+      
+      // Update title to include percentage if not explicitly provided
+      if (!title) {
+        invoiceTitle = `${percentage}% of ${estimate.title}`;
+      }
+    }
+
+    // Create invoice with calculated or full amount
     const invoiceResult = await req.app.locals.db.query(
       `INSERT INTO invoices (
         invoice_number, title, description, customer_id, customer_name, customer_email, 
-        customer_phone, customer_address, estimate_id, subtotal, tax_rate, 
+        customer_phone, customer_address, estimate_id, project_id, subtotal, tax_rate, 
         tax_amount, total_amount, due_date, notes, created_by
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) RETURNING *`,
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) RETURNING *`,
       [
         invoiceNumber, 
-        title || estimateData.title, 
-        estimateData.description, 
-        estimateData.customer_id, 
-        estimateData.customer_name, 
-        estimateData.customer_email,
-        estimateData.customer_phone, 
-        estimateData.customer_address, 
+        invoiceTitle, 
+        estimate.description, 
+        estimate.project_customer_id, 
+        estimate.customer_name, 
+        estimate.customer_email,
+        estimate.customer_phone, 
+        estimate.customer_address, 
         estimateId, 
-        estimateData.subtotal, 
-        estimateData.tax_rate, 
-        estimateData.tax_amount, 
-        estimateData.total_amount, 
+        estimate.project_id,
+        invoiceAmount, // Use calculated amount as subtotal
+        0, // No tax for partial invoices by default
+        0, // No tax amount
+        invoiceAmount, // Total amount same as subtotal
         due_date || null, 
-        estimateData.notes, 
+        estimate.notes, 
         req.user.userId
       ]
     );
 
     const invoiceId = invoiceResult.rows[0].id;
 
-    // Copy estimate items to invoice items
-    const estimateItems = estimate.rows.filter(row => row.item_description);
-    for (const item of estimateItems) {
+    // Create a single invoice item representing the partial estimate
+    if (percentage && amount) {
+      // Create item for partial estimate
       await req.app.locals.db.query(
         'INSERT INTO invoice_items (invoice_id, description, quantity, unit_price, total_price) VALUES ($1, $2, $3, $4, $5)',
-        [invoiceId, item.item_description, item.quantity, item.unit_price, item.total_price]
+        [
+          invoiceId, 
+          `${percentage}% of Estimate: ${estimate.title}`, 
+          1, 
+          invoiceAmount, 
+          invoiceAmount
+        ]
+      );
+    } else {
+      // For full estimates, create a general item
+      await req.app.locals.db.query(
+        'INSERT INTO invoice_items (invoice_id, description, quantity, unit_price, total_price) VALUES ($1, $2, $3, $4, $5)',
+        [
+          invoiceId, 
+          `Estimate: ${estimate.title}`, 
+          1, 
+          invoiceAmount, 
+          invoiceAmount
+        ]
       );
     }
 
     const fullInvoice = await getInvoiceWithItems(req.app.locals.db, invoiceId);
+
+    // Generate PDF after creating invoice
+    try {
+      const pdfBuffer = await PDFService.generateInvoicePDF(fullInvoice, req.app.locals.db);
+      
+      // Create invoices directory if it doesn't exist
+      const invoicesDir = path.join('uploads/invoices/');
+      if (!fs.existsSync(invoicesDir)) {
+        fs.mkdirSync(invoicesDir, { recursive: true });
+      }
+      
+      // Save PDF to invoices directory
+      const pdfPath = path.join(invoicesDir, `invoice-${fullInvoice.id}.pdf`);
+      fs.writeFileSync(pdfPath, pdfBuffer);
+      
+      // Update invoice with PDF path
+      await req.app.locals.db.query(
+        'UPDATE invoices SET pdf_path = $1 WHERE id = $2',
+        [pdfPath, fullInvoice.id]
+      );
+      
+      fullInvoice.pdf_path = pdfPath;
+    } catch (pdfError) {
+      console.error('Failed to generate PDF for invoice:', pdfError);
+      // Continue without PDF - don't fail the entire operation
+    }
 
     res.status(201).json({
       message: 'Invoice created successfully from estimate',
@@ -516,6 +625,160 @@ async function generateInvoiceNumber(db) {
   const count = parseInt(result.rows[0].count);
   return `INV-${year}-${String(count + 1).padStart(4, '0')}`;
 }
+
+// GET /api/invoices/:id/download - Download invoice PDF
+router.get('/:id/download', async (req, res) => {
+  try {
+    const invoiceId = parseInt(req.params.id);
+    
+    if (isNaN(invoiceId)) {
+      return res.status(400).json({ message: 'Invalid invoice ID' });
+    }
+
+    const invoice = await getInvoiceWithItems(req.app.locals.db, invoiceId);
+
+    if (!invoice) {
+      return res.status(404).json({ message: 'Invoice not found' });
+    }
+
+    // Check if PDF exists
+    if (invoice.pdf_path && fs.existsSync(invoice.pdf_path)) {
+      const downloadName = `invoice-${invoice.invoice_number}.pdf`;
+      return res.download(invoice.pdf_path, downloadName);
+    }
+
+    // If no PDF exists, generate one
+    try {
+      const pdfBuffer = await PDFService.generateInvoicePDF(invoice, req.app.locals.db);
+      
+      // Save PDF to invoices directory
+      const invoicesDir = path.join('uploads/invoices/');
+      if (!fs.existsSync(invoicesDir)) {
+        fs.mkdirSync(invoicesDir, { recursive: true });
+      }
+      
+      const pdfPath = path.join(invoicesDir, `invoice-${invoice.id}.pdf`);
+      fs.writeFileSync(pdfPath, pdfBuffer);
+      
+      // Update invoice with PDF path
+      await req.app.locals.db.query(
+        'UPDATE invoices SET pdf_path = $1 WHERE id = $2',
+        [pdfPath, invoice.id]
+      );
+      
+      const downloadName = `invoice-${invoice.invoice_number}.pdf`;
+      return res.download(pdfPath, downloadName);
+    } catch (pdfError) {
+      console.error('Failed to generate PDF for invoice:', pdfError);
+      return res.status(500).json({ message: 'Failed to generate PDF' });
+    }
+
+  } catch (error) {
+    console.error('Download invoice PDF error:', error);
+    res.status(500).json({ message: 'Internal server error' });
+  }
+});
+
+// GET /api/invoices/:id/view - View invoice PDF in browser
+router.get('/:id/view', async (req, res) => {
+  try {
+    const invoiceId = parseInt(req.params.id);
+    
+    if (isNaN(invoiceId)) {
+      return res.status(400).json({ message: 'Invalid invoice ID' });
+    }
+
+    const invoice = await getInvoiceWithItems(req.app.locals.db, invoiceId);
+
+    if (!invoice) {
+      return res.status(404).json({ message: 'Invoice not found' });
+    }
+
+    // Check if PDF exists
+    if (invoice.pdf_path && fs.existsSync(invoice.pdf_path)) {
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', 'inline; filename="invoice-' + invoice.invoice_number + '.pdf"');
+      return fs.createReadStream(invoice.pdf_path).pipe(res);
+    }
+
+    // If no PDF exists, generate one
+    try {
+      const pdfBuffer = await PDFService.generateInvoicePDF(invoice, req.app.locals.db);
+      
+      // Save PDF to invoices directory
+      const invoicesDir = path.join('uploads/invoices/');
+      if (!fs.existsSync(invoicesDir)) {
+        fs.mkdirSync(invoicesDir, { recursive: true });
+      }
+      
+      const pdfPath = path.join(invoicesDir, `invoice-${invoice.id}.pdf`);
+      fs.writeFileSync(pdfPath, pdfBuffer);
+      
+      // Update invoice with PDF path
+      await req.app.locals.db.query(
+        'UPDATE invoices SET pdf_path = $1 WHERE id = $2',
+        [pdfPath, invoice.id]
+      );
+      
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', 'inline; filename="invoice-' + invoice.invoice_number + '.pdf"');
+      return res.send(pdfBuffer);
+    } catch (pdfError) {
+      console.error('Failed to generate PDF for invoice:', pdfError);
+      return res.status(500).json({ message: 'Failed to generate PDF' });
+    }
+
+  } catch (error) {
+    console.error('View invoice PDF error:', error);
+    res.status(500).json({ message: 'Internal server error' });
+  }
+});
+
+// POST /api/invoices/:id/regenerate-pdf - Regenerate invoice PDF
+router.post('/:id/regenerate-pdf', async (req, res) => {
+  try {
+    const invoiceId = parseInt(req.params.id);
+    
+    if (isNaN(invoiceId)) {
+      return res.status(400).json({ message: 'Invalid invoice ID' });
+    }
+
+    const invoice = await getInvoiceWithItems(req.app.locals.db, invoiceId);
+
+    if (!invoice) {
+      return res.status(404).json({ message: 'Invoice not found' });
+    }
+
+    try {
+      const pdfBuffer = await PDFService.generateInvoicePDF(invoice, req.app.locals.db);
+      
+      // Create invoices directory if it doesn't exist
+      const invoicesDir = path.join('uploads/invoices/');
+      if (!fs.existsSync(invoicesDir)) {
+        fs.mkdirSync(invoicesDir, { recursive: true });
+      }
+      
+      // Save PDF to invoices directory
+      const pdfPath = path.join(invoicesDir, `invoice-${invoice.id}.pdf`);
+      fs.writeFileSync(pdfPath, pdfBuffer);
+      
+      // Update invoice with PDF path
+      await req.app.locals.db.query(
+        'UPDATE invoices SET pdf_path = $1 WHERE id = $2',
+        [pdfPath, invoice.id]
+      );
+      
+      res.json({ message: 'PDF regenerated successfully', pdf_path: pdfPath });
+    } catch (pdfError) {
+      console.error('Failed to regenerate PDF for invoice:', pdfError);
+      return res.status(500).json({ message: 'Failed to regenerate PDF' });
+    }
+
+  } catch (error) {
+    console.error('Regenerate invoice PDF error:', error);
+    res.status(500).json({ message: 'Internal server error' });
+  }
+});
 
 // Helper function to get invoice with items
 async function getInvoiceWithItems(db, invoiceId) {

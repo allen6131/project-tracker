@@ -2,6 +2,9 @@ const express = require('express');
 const { body, validationResult } = require('express-validator');
 const { authenticateToken, requireAdmin, requireActive } = require('../middleware/auth');
 const EmailService = require('../services/emailService');
+const PDFService = require('../services/pdfService');
+const path = require('path');
+const fs = require('fs');
 
 const router = express.Router();
 
@@ -178,6 +181,32 @@ router.post('/', [
 
     // Get the created change order with items
     const fullChangeOrder = await getChangeOrderWithItems(req.app.locals.db, changeOrderId);
+
+    // Generate PDF after creating change order
+    try {
+      const pdfBuffer = await PDFService.generateChangeOrderPDF(fullChangeOrder, req.app.locals.db);
+      
+      // Create change-orders directory if it doesn't exist
+      const changeOrdersDir = path.join('uploads/change-orders/');
+      if (!fs.existsSync(changeOrdersDir)) {
+        fs.mkdirSync(changeOrdersDir, { recursive: true });
+      }
+      
+      // Save PDF to change-orders directory
+      const pdfPath = path.join(changeOrdersDir, `change-order-${fullChangeOrder.id}.pdf`);
+      fs.writeFileSync(pdfPath, pdfBuffer);
+      
+      // Update change order with PDF path
+      await req.app.locals.db.query(
+        'UPDATE change_orders SET pdf_path = $1 WHERE id = $2',
+        [pdfPath, fullChangeOrder.id]
+      );
+      
+      fullChangeOrder.pdf_path = pdfPath;
+    } catch (pdfError) {
+      console.error('Failed to generate PDF for change order:', pdfError);
+      // Continue without PDF - don't fail the entire operation
+    }
 
     res.status(201).json({
       message: 'Change order created successfully',
@@ -456,5 +485,255 @@ async function getChangeOrderWithItems(db, changeOrderId) {
 
   return changeOrder;
 }
+
+// GET /api/change-orders/:id/view - View change order PDF in browser
+router.get('/:id/view', async (req, res) => {
+  try {
+    const changeOrderId = parseInt(req.params.id);
+    
+    if (isNaN(changeOrderId)) {
+      return res.status(400).json({ message: 'Invalid change order ID' });
+    }
+
+    const changeOrder = await getChangeOrderWithItems(req.app.locals.db, changeOrderId);
+
+    if (!changeOrder) {
+      return res.status(404).json({ message: 'Change order not found' });
+    }
+
+    console.log(`Attempting to view PDF for change order ${changeOrderId}`);
+
+    // Check if PDF exists and is valid
+    if (changeOrder.pdf_path && fs.existsSync(changeOrder.pdf_path)) {
+      try {
+        const stats = fs.statSync(changeOrder.pdf_path);
+        if (stats.size > 0) {
+          console.log(`Found existing PDF for change order ${changeOrderId} at ${changeOrder.pdf_path}`);
+          res.setHeader('Content-Type', 'application/pdf');
+          res.setHeader('Content-Disposition', 'inline; filename="change-order-' + changeOrder.change_order_number + '.pdf"');
+          return fs.createReadStream(changeOrder.pdf_path).pipe(res);
+        } else {
+          console.log(`PDF file exists but is empty for change order ${changeOrderId}, regenerating...`);
+        }
+      } catch (fileError) {
+        console.log(`Error reading existing PDF for change order ${changeOrderId}:`, fileError.message);
+      }
+    } else {
+      console.log(`No PDF found for change order ${changeOrderId}, generating new one...`);
+    }
+
+    // Generate PDF if it doesn't exist or is invalid
+    try {
+      console.log(`Generating PDF for change order ${changeOrderId}...`);
+      const pdfBuffer = await PDFService.generateChangeOrderPDF(changeOrder, req.app.locals.db);
+      
+      if (!pdfBuffer || pdfBuffer.length === 0) {
+        throw new Error('Generated PDF buffer is empty');
+      }
+      
+      // Create change-orders directory if it doesn't exist
+      const changeOrdersDir = path.join('uploads/change-orders/');
+      if (!fs.existsSync(changeOrdersDir)) {
+        fs.mkdirSync(changeOrdersDir, { recursive: true });
+      }
+      
+      const pdfPath = path.join(changeOrdersDir, `change-order-${changeOrder.id}.pdf`);
+      fs.writeFileSync(pdfPath, pdfBuffer);
+      
+      // Verify the file was written correctly
+      const stats = fs.statSync(pdfPath);
+      if (stats.size === 0) {
+        throw new Error('Written PDF file is empty');
+      }
+      
+      console.log(`PDF generated successfully for change order ${changeOrderId}, size: ${stats.size} bytes`);
+      
+      // Update change order with PDF path
+      await req.app.locals.db.query(
+        'UPDATE change_orders SET pdf_path = $1 WHERE id = $2',
+        [pdfPath, changeOrder.id]
+      );
+      
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', 'inline; filename="change-order-' + changeOrder.change_order_number + '.pdf"');
+      return res.send(pdfBuffer);
+    } catch (pdfError) {
+      console.error('Failed to generate PDF for change order:', pdfError);
+      
+      // Return a basic HTML response with error details for debugging
+      const errorHtml = `
+        <!DOCTYPE html>
+        <html>
+        <head>
+          <title>PDF Generation Error</title>
+          <style>
+            body { font-family: Arial, sans-serif; max-width: 600px; margin: 50px auto; padding: 20px; }
+            .error { background-color: #fee; border: 1px solid #fcc; padding: 20px; border-radius: 5px; }
+            .details { background-color: #f9f9f9; padding: 10px; margin: 10px 0; border-radius: 3px; }
+            .change-order-info { background-color: #fef3c7; padding: 15px; border-radius: 5px; margin: 20px 0; }
+          </style>
+        </head>
+        <body>
+          <div class="error">
+            <h2>PDF Generation Failed</h2>
+            <p>Unable to generate PDF for change order ${changeOrder.change_order_number}.</p>
+            <div class="details">
+              <strong>Error:</strong> ${pdfError.message}
+            </div>
+            <div class="change-order-info">
+              <h3>Change Order Information:</h3>
+              <p><strong>Number:</strong> ${changeOrder.change_order_number}</p>
+              <p><strong>Title:</strong> ${changeOrder.title}</p>
+              <p><strong>Project:</strong> ${changeOrder.project_name || 'N/A'}</p>
+              <p><strong>Customer:</strong> ${changeOrder.customer_name || 'N/A'}</p>
+              <p><strong>Amount:</strong> $${changeOrder.total_amount.toFixed(2)}</p>
+              <p><strong>Created:</strong> ${new Date(changeOrder.created_at).toLocaleDateString()}</p>
+            </div>
+            <p>Please contact support if this issue persists.</p>
+          </div>
+        </body>
+        </html>
+      `;
+      
+      res.setHeader('Content-Type', 'text/html');
+      return res.send(errorHtml);
+    }
+
+  } catch (error) {
+    console.error('View change order PDF error:', error);
+    res.status(500).json({ message: 'Internal server error' });
+  }
+});
+
+// GET /api/change-orders/:id/download - Download change order PDF
+router.get('/:id/download', async (req, res) => {
+  try {
+    const changeOrderId = parseInt(req.params.id);
+    
+    if (isNaN(changeOrderId)) {
+      return res.status(400).json({ message: 'Invalid change order ID' });
+    }
+
+    const changeOrder = await getChangeOrderWithItems(req.app.locals.db, changeOrderId);
+
+    if (!changeOrder) {
+      return res.status(404).json({ message: 'Change order not found' });
+    }
+
+    // Check if PDF exists
+    if (changeOrder.pdf_path && fs.existsSync(changeOrder.pdf_path)) {
+      const downloadName = `change-order-${changeOrder.change_order_number}.pdf`;
+      return res.download(changeOrder.pdf_path, downloadName);
+    }
+
+    // If no PDF exists, generate one
+    try {
+      const pdfBuffer = await PDFService.generateChangeOrderPDF(changeOrder, req.app.locals.db);
+      
+      // Save PDF to change-orders directory
+      const changeOrdersDir = path.join('uploads/change-orders/');
+      if (!fs.existsSync(changeOrdersDir)) {
+        fs.mkdirSync(changeOrdersDir, { recursive: true });
+      }
+      
+      const pdfPath = path.join(changeOrdersDir, `change-order-${changeOrder.id}.pdf`);
+      fs.writeFileSync(pdfPath, pdfBuffer);
+      
+      // Update change order with PDF path
+      await req.app.locals.db.query(
+        'UPDATE change_orders SET pdf_path = $1 WHERE id = $2',
+        [pdfPath, changeOrder.id]
+      );
+      
+      const downloadName = `change-order-${changeOrder.change_order_number}.pdf`;
+      return res.download(pdfPath, downloadName);
+    } catch (pdfError) {
+      console.error('Failed to generate PDF for change order:', pdfError);
+      return res.status(500).json({ message: 'Failed to generate PDF' });
+    }
+
+  } catch (error) {
+    console.error('Download change order PDF error:', error);
+    res.status(500).json({ message: 'Internal server error' });
+  }
+});
+
+// POST /api/change-orders/:id/regenerate-pdf - Regenerate change order PDF
+router.post('/:id/regenerate-pdf', async (req, res) => {
+  try {
+    const changeOrderId = parseInt(req.params.id);
+    
+    if (isNaN(changeOrderId)) {
+      return res.status(400).json({ message: 'Invalid change order ID' });
+    }
+
+    const changeOrder = await getChangeOrderWithItems(req.app.locals.db, changeOrderId);
+
+    if (!changeOrder) {
+      return res.status(404).json({ message: 'Change order not found' });
+    }
+
+    try {
+      console.log(`Regenerating PDF for change order ${changeOrderId}...`);
+      
+      // Delete existing PDF if it exists
+      if (changeOrder.pdf_path && fs.existsSync(changeOrder.pdf_path)) {
+        try {
+          fs.unlinkSync(changeOrder.pdf_path);
+          console.log(`Deleted existing PDF for change order ${changeOrderId}`);
+        } catch (deleteError) {
+          console.warn(`Failed to delete existing PDF for change order ${changeOrderId}:`, deleteError.message);
+        }
+      }
+      
+      const pdfBuffer = await PDFService.generateChangeOrderPDF(changeOrder, req.app.locals.db);
+      
+      if (!pdfBuffer || pdfBuffer.length === 0) {
+        throw new Error('Generated PDF buffer is empty');
+      }
+      
+      // Create change-orders directory if it doesn't exist
+      const changeOrdersDir = path.join('uploads/change-orders/');
+      if (!fs.existsSync(changeOrdersDir)) {
+        fs.mkdirSync(changeOrdersDir, { recursive: true });
+      }
+      
+      // Save PDF to change-orders directory
+      const pdfPath = path.join(changeOrdersDir, `change-order-${changeOrder.id}.pdf`);
+      fs.writeFileSync(pdfPath, pdfBuffer);
+      
+      // Verify the file was written correctly
+      const stats = fs.statSync(pdfPath);
+      if (stats.size === 0) {
+        throw new Error('Written PDF file is empty');
+      }
+      
+      console.log(`PDF regenerated successfully for change order ${changeOrderId}, size: ${stats.size} bytes`);
+      
+      // Update change order with PDF path
+      await req.app.locals.db.query(
+        'UPDATE change_orders SET pdf_path = $1 WHERE id = $2',
+        [pdfPath, changeOrder.id]
+      );
+      
+      res.json({ 
+        message: 'PDF regenerated successfully', 
+        pdf_path: pdfPath,
+        file_size: stats.size 
+      });
+    } catch (pdfError) {
+      console.error('Failed to regenerate PDF for change order:', pdfError);
+      return res.status(500).json({ 
+        message: 'Failed to regenerate PDF', 
+        error: pdfError.message,
+        change_order_id: changeOrder.id 
+      });
+    }
+
+  } catch (error) {
+    console.error('Regenerate change order PDF error:', error);
+    res.status(500).json({ message: 'Internal server error' });
+  }
+});
 
 module.exports = router; 

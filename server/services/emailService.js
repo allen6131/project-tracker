@@ -1,6 +1,7 @@
-const { SESClient, SendEmailCommand } = require('@aws-sdk/client-ses');
+const sgMail = require('@sendgrid/mail');
 const fs = require('fs');
 const path = require('path');
+const PDFService = require('./pdfService');
 
 // Try to load config.js, fall back to config.example.js
 let config;
@@ -11,76 +12,78 @@ try {
   config = require('../config.example.js');
 }
 
-// Configure AWS SES client with proper error handling
-let sesClient;
+// Configure SendGrid with proper error handling
+let isConfigured = false;
 try {
-  const awsAccessKeyId = config.AWS_ACCESS_KEY_ID || process.env.AWS_ACCESS_KEY_ID;
-  const awsSecretAccessKey = config.AWS_SECRET_ACCESS_KEY || process.env.AWS_SECRET_ACCESS_KEY;
+  const apiKey = config.SENDGRID_API_KEY || process.env.SENDGRID_API_KEY;
   
-  if (!awsAccessKeyId || !awsSecretAccessKey || 
-      awsAccessKeyId.includes('your-aws-access-key') || 
-      awsSecretAccessKey.includes('your-aws-secret-access-key')) {
-    console.warn('AWS SES credentials not configured - email features will be disabled');
-    sesClient = null;
+  if (!apiKey || apiKey.includes('your-sendgrid-api-key')) {
+    console.warn('SendGrid API key not configured - email features will be disabled');
+    isConfigured = false;
   } else {
-    sesClient = new SESClient({
-      region: config.AWS_REGION || process.env.AWS_REGION || 'us-east-1',
-      credentials: {
-        accessKeyId: awsAccessKeyId,
-        secretAccessKey: awsSecretAccessKey,
-      },
-    });
+    sgMail.setApiKey(apiKey);
+    isConfigured = true;
+    console.log('SendGrid email service configured successfully');
   }
 } catch (error) {
-  console.error('Failed to initialize AWS SES client:', error);
-  sesClient = null;
+  console.error('Failed to initialize SendGrid:', error);
+  isConfigured = false;
 }
 
 class EmailService {
   static isAvailable() {
-    return sesClient !== null;
+    return isConfigured;
   }
 
-  static async sendEmail({ to, subject, htmlBody, textBody, from = null }) {
+  static async sendEmail({ to, subject, htmlBody, textBody, from = null, attachments = [] }) {
     if (!this.isAvailable()) {
-      console.warn('Email service not available - AWS SES not configured');
+      console.warn('Email service not available - SendGrid not configured');
       return { success: false, error: 'Email service not configured' };
     }
 
-    const fromEmail = from || config.FROM_EMAIL || process.env.FROM_EMAIL || 'noreply@yourdomain.com';
-    
-    const params = {
-      Source: fromEmail,
-      Destination: {
-        ToAddresses: Array.isArray(to) ? to : [to],
-      },
-      Message: {
-        Subject: {
-          Data: subject,
-          Charset: 'UTF-8',
-        },
-        Body: {
-          Html: {
-            Data: htmlBody,
-            Charset: 'UTF-8',
-          },
-          Text: {
-            Data: textBody || htmlBody.replace(/<[^>]*>/g, ''), // Strip HTML for text version
-            Charset: 'UTF-8',
-          },
-        },
-      },
-    };
-
     try {
-      const command = new SendEmailCommand(params);
-      const result = await sesClient.send(command);
-      console.log('Email sent successfully:', result.MessageId);
-      return { success: true, messageId: result.MessageId };
+      const fromEmail = from || config.FROM_EMAIL || process.env.FROM_EMAIL || 'noreply@amptrack.com';
+      const fromName = config.FROM_NAME || process.env.FROM_NAME || 'AmpTrack';
+      
+      const msg = {
+        to,
+        from: {
+          email: fromEmail,
+          name: fromName
+        },
+        subject,
+        text: textBody || this.stripHtml(htmlBody),
+        html: htmlBody,
+      };
+      
+      // Add attachments if provided
+      if (attachments && attachments.length > 0) {
+        msg.attachments = attachments.map(attachment => ({
+          content: attachment.content.toString('base64'),
+          filename: attachment.filename,
+          type: attachment.contentType || 'application/octet-stream',
+          disposition: 'attachment'
+        }));
+      }
+      
+      await sgMail.send(msg);
+      console.log(`Email sent successfully to ${to}`);
+      return { success: true };
     } catch (error) {
-      console.error('Failed to send email:', error);
-      throw new Error(`Failed to send email: ${error.message}`);
+      console.error('SendGrid error:', error);
+      if (error.response) {
+        console.error('SendGrid error response:', error.response.body);
+      }
+      return { 
+        success: false, 
+        error: error.message || 'Failed to send email' 
+      };
     }
+  }
+
+  static stripHtml(html) {
+    if (!html) return '';
+    return html.replace(/<[^>]*>/g, '');
   }
 
   static async sendWelcomeEmail(user) {
@@ -140,7 +143,7 @@ class EmailService {
     });
   }
 
-  static async sendPasswordResetEmail(user, resetToken) {
+  static async sendPasswordResetEmail(email, resetToken, username) {
     if (!this.isAvailable()) {
       console.warn('Cannot send password reset email - email service not configured');
       return { success: false, error: 'Email service not configured' };
@@ -167,7 +170,7 @@ class EmailService {
           <h1>Password Reset Request</h1>
         </div>
         <div class="content">
-          <h2>Hello ${user.username}!</h2>
+          <h2>Hello ${username}!</h2>
           <p>We received a request to reset your password for your AmpTrack account.</p>
           <p>Click the button below to reset your password:</p>
           <a href="${resetUrl}" class="button">Reset Your Password</a>
@@ -185,7 +188,7 @@ class EmailService {
     `;
 
     return await this.sendEmail({
-      to: user.email,
+      to: email,
       subject,
       htmlBody,
     });
@@ -445,6 +448,105 @@ class EmailService {
       to: recipientEmail,
       subject,
       htmlBody,
+    });
+  }
+
+  static async sendSimpleEstimateEmail(estimate, recipientEmail, senderName, db) {
+    if (!this.isAvailable()) {
+      console.warn('Cannot send estimate email - email service not configured');
+      return { success: false, error: 'Email service not configured' };
+    }
+
+    const subject = `Estimate for ${estimate.project_name || 'Project'} from ${senderName}`;
+    
+    // Generate PDF attachment
+    let pdfAttachment = null;
+    try {
+      const pdfBuffer = await PDFService.generateEstimatePDF(estimate, db);
+      pdfAttachment = {
+        filename: `estimate-${estimate.id}.pdf`,
+        content: pdfBuffer,
+        contentType: 'application/pdf'
+      };
+    } catch (error) {
+      console.error('Failed to generate estimate PDF:', error);
+    }
+    
+    const htmlBody = `
+      <!DOCTYPE html>
+      <html>
+      <head>
+        <style>
+          body { font-family: Arial, sans-serif; max-width: 700px; margin: 0 auto; padding: 20px; }
+          .header { background-color: #10B981; color: white; padding: 20px; text-align: center; border-radius: 8px 8px 0 0; }
+          .content { background-color: #f8f9fa; padding: 30px; border-radius: 0 0 8px 8px; }
+          .estimate-details { background-color: white; padding: 20px; border-radius: 6px; margin: 20px 0; }
+          .footer { text-align: center; margin-top: 30px; color: #666; font-size: 14px; }
+          .status-badge { padding: 4px 12px; border-radius: 20px; font-size: 12px; font-weight: bold; }
+          .status-draft { background-color: #f3f4f6; color: #374151; }
+          .status-sent { background-color: #dbeafe; color: #1d4ed8; }
+          .status-approved { background-color: #d1fae5; color: #065f46; }
+          .total-amount { font-size: 24px; font-weight: bold; color: #10B981; margin: 20px 0; }
+          .document-note { background-color: #fef3c7; border: 1px solid #f59e0b; padding: 15px; border-radius: 6px; margin: 20px 0; }
+        </style>
+      </head>
+      <body>
+        <div class="header">
+          <h1>Project Estimate</h1>
+        </div>
+        <div class="content">
+          <div class="estimate-details">
+            <h2>${estimate.title}</h2>
+            ${estimate.description ? `<p><strong>Description:</strong> ${estimate.description}</p>` : ''}
+            
+            <div style="display: flex; justify-content: space-between; margin: 20px 0;">
+              <div>
+                <p><strong>Estimate ID:</strong> #${estimate.id}</p>
+                <p><strong>Project:</strong> ${estimate.project_name || 'N/A'}</p>
+                <p><strong>Date:</strong> ${new Date(estimate.created_at).toLocaleDateString()}</p>
+                <p><strong>Status:</strong> <span class="status-badge status-${estimate.status}">${estimate.status.toUpperCase()}</span></p>
+              </div>
+              <div style="text-align: right;">
+                <h3>From: ${senderName}</h3>
+                ${estimate.customer_name ? `<p><strong>Customer:</strong> ${estimate.customer_name}</p>` : ''}
+              </div>
+            </div>
+
+            <div class="total-amount">
+              <div style="text-align: center; padding: 20px; border: 2px solid #10B981; border-radius: 8px;">
+                <div style="font-size: 16px; color: #6b7280; margin-bottom: 5px;">Total Estimate Amount</div>
+                <div>$${parseFloat(estimate.total_amount).toFixed(2)}</div>
+              </div>
+            </div>
+
+            <div class="document-note">
+              <strong>📎 Estimate Document:</strong> Please find the detailed estimate document attached to this email as a PDF.
+            </div>
+
+            ${estimate.notes ? `
+              <div style="margin-top: 20px;">
+                <h4>Notes:</h4>
+                <p style="background-color: #f9fafb; padding: 15px; border-radius: 6px;">${estimate.notes}</p>
+              </div>
+            ` : ''}
+          </div>
+
+          <p>Thank you for considering our services for your project. The estimate amount shown above covers all work outlined in the attached document.</p>
+          <p>If you have any questions about this estimate or would like to discuss the project further, please don't hesitate to contact us.</p>
+          <p>We look forward to the opportunity to work with you!</p>
+        </div>
+        <div class="footer">
+          <p>© 2024 AmpTrack. All rights reserved.</p>
+        </div>
+      </body>
+      </html>
+    `;
+
+    return await this.sendEmail({
+      to: recipientEmail,
+      subject,
+      htmlBody,
+      attachments: pdfAttachment ? [pdfAttachment] : []
     });
   }
 

@@ -170,8 +170,18 @@ router.delete('/todolists/:listId', async (req, res) => {
 // POST /api/todolists/:listId/items - Create a new todo item
 router.post('/todolists/:listId/items', [
     body('content').trim().notEmpty().withMessage('Content is required'),
-    body('assigned_to').optional().isInt().withMessage('Assigned to must be a valid user ID'),
-    body('due_date').optional().isISO8601().withMessage('Due date must be a valid date (YYYY-MM-DD)')
+    body('assigned_to').optional().custom((value) => {
+        if (value === null || value === undefined || value === '') return true; // Allow null/empty for no assignment
+        if (!Number.isInteger(Number(value))) throw new Error('Assigned to must be a valid user ID');
+        return true;
+    }),
+    body('due_date').optional().custom((value) => {
+        if (value === null || value === undefined || value === '') return true; // Allow null/empty for no due date
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) throw new Error('Due date must be in YYYY-MM-DD format');
+        const date = new Date(value);
+        if (isNaN(date.getTime())) throw new Error('Due date must be a valid date');
+        return true;
+    })
 ], async (req, res) => {
     const errors = validationResult(req);
     if (!errors.isEmpty()) {
@@ -185,23 +195,26 @@ router.post('/todolists/:listId/items', [
         }
         const { content, assigned_to, due_date } = req.body;
 
+        // Process assigned_to - convert empty string, 0, or null to null
+        const finalAssignedTo = (assigned_to === null || assigned_to === undefined || assigned_to === '' || assigned_to === 0) ? null : parseInt(assigned_to);
+
         // Validate assigned_to user exists and is active if provided
-        if (assigned_to) {
+        if (finalAssignedTo) {
             const userCheck = await req.app.locals.db.query(
                 'SELECT id FROM users WHERE id = $1 AND is_active = true',
-                [assigned_to]
+                [finalAssignedTo]
             );
             if (userCheck.rows.length === 0) {
                 return res.status(400).json({ message: 'Invalid or inactive user for assignment' });
             }
         }
 
-        // Convert due_date to proper format or null
-        const formattedDueDate = due_date && due_date.trim() ? due_date : null;
+        // Process due_date - convert empty string or null to null
+        const finalDueDate = (due_date === null || due_date === undefined || due_date === '' || !due_date.trim()) ? null : due_date;
 
         const result = await req.app.locals.db.query(
             'INSERT INTO todo_items (todo_list_id, content, assigned_to, due_date) VALUES ($1, $2, $3, $4) RETURNING *',
-            [listId, content, assigned_to || null, formattedDueDate]
+            [listId, content, finalAssignedTo, finalDueDate]
         );
 
         // Get the created item with user information
@@ -225,13 +238,13 @@ router.put('/todoitems/:itemId', [
     body('content').optional().trim().notEmpty().withMessage('Content cannot be empty'),
     body('is_completed').optional().isBoolean().withMessage('is_completed must be a boolean'),
     body('assigned_to').optional().custom((value) => {
-        if (value === null || value === '') return true; // Allow null/empty for unassigning
-        if (!Number.isInteger(Number(value))) throw new Error('Assigned to must be a valid user ID or null');
+        if (value === null || value === undefined || value === '') return true; // Allow null/empty for unassigning
+        if (!Number.isInteger(Number(value))) throw new Error('Assigned to must be a valid user ID');
         return true;
     }),
     body('due_date').optional().custom((value) => {
-        if (value === null || value === '') return true; // Allow null/empty for removing due date
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) throw new Error('Due date must be in YYYY-MM-DD format or null');
+        if (value === null || value === undefined || value === '') return true; // Allow null/empty for removing due date
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) throw new Error('Due date must be in YYYY-MM-DD format');
         const date = new Date(value);
         if (isNaN(date.getTime())) throw new Error('Due date must be a valid date');
         return true;
@@ -257,8 +270,12 @@ router.put('/todoitems/:itemId', [
         }
         const currentItem = currentItemRes.rows[0];
 
+        // Process assigned_to - convert empty string or null to null, preserve existing if undefined
+        const finalAssignedTo = assigned_to === null || assigned_to === undefined || assigned_to === '' || assigned_to === 0 
+            ? null 
+            : (assigned_to !== undefined ? parseInt(assigned_to) : currentItem.assigned_to);
+
         // Validate assigned_to user exists and is active if provided and not null/empty
-        const finalAssignedTo = assigned_to === null || assigned_to === '' ? null : (assigned_to !== undefined ? parseInt(assigned_to) : currentItem.assigned_to);
         if (finalAssignedTo) {
             const userCheck = await req.app.locals.db.query(
                 'SELECT id FROM users WHERE id = $1 AND is_active = true',
@@ -269,8 +286,10 @@ router.put('/todoitems/:itemId', [
             }
         }
 
-        // Handle due_date - convert empty string to null, preserve existing if undefined
-        const finalDueDate = due_date === null || due_date === '' ? null : (due_date !== undefined ? due_date : currentItem.due_date);
+        // Process due_date - convert empty string to null, preserve existing if undefined
+        const finalDueDate = due_date === null || due_date === undefined || due_date === '' || (due_date && !due_date.trim())
+            ? null 
+            : (due_date !== undefined ? due_date : currentItem.due_date);
 
         // Prepare update query
         const finalContent = content !== undefined ? content : currentItem.content;

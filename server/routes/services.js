@@ -207,7 +207,7 @@ router.post('/', authenticateToken, requireAdmin, [
       standard_rate, 
       cost || null, 
       notes || null, 
-      req.user.id
+      req.user.userId
     ]);
 
     res.status(201).json({

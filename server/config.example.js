@@ -6,11 +6,10 @@ module.exports = {
   JWT_EXPIRES_IN: process.env.JWT_EXPIRES_IN || '7d',
   NODE_ENV: process.env.NODE_ENV || 'development',
   
-  // AWS SES Configuration for Email Services
-  AWS_REGION: process.env.AWS_REGION || 'us-east-1',
-  AWS_ACCESS_KEY_ID: process.env.AWS_ACCESS_KEY_ID || 'your-aws-access-key-id',
-  AWS_SECRET_ACCESS_KEY: process.env.AWS_SECRET_ACCESS_KEY || 'your-aws-secret-access-key',
+  // SendGrid Configuration for Email Services
+  SENDGRID_API_KEY: process.env.SENDGRID_API_KEY || 'SG.your-sendgrid-api-key-here',
   FROM_EMAIL: process.env.FROM_EMAIL || 'noreply@yourdomain.com',
+  FROM_NAME: process.env.FROM_NAME || 'AmpTrack',
   
   // Client URL for email links
   CLIENT_URL: process.env.CLIENT_URL || 'http://localhost:3000',
