@@ -246,7 +246,7 @@ router.post('/:customerId/contacts', [
   body('phone').optional().isLength({ max: 50 }).withMessage('Phone must be 50 characters or less'),
   body('position').optional().isLength({ max: 100 }).withMessage('Position must be 100 characters or less'),
   body('department').optional().isLength({ max: 100 }).withMessage('Department must be 100 characters or less'),
-  body('is_primary').optional().isBoolean().withMessage('is_primary must be a boolean'),
+  body('is_primary').optional().toBoolean().isBoolean().withMessage('is_primary must be a boolean'),
   body('notes').optional().isLength({ max: 1000 }).withMessage('Notes must be 1000 characters or less')
 ], async (req, res) => {
   const errors = validationResult(req);
@@ -262,9 +262,10 @@ router.post('/:customerId/contacts', [
     }
 
     const { first_name, last_name, email, phone, position, department, is_primary, notes } = req.body;
+    const isPrimary = typeof is_primary === 'boolean' ? is_primary : false;
 
     // If this is being set as primary, unset other primary contacts
-    if (is_primary) {
+    if (isPrimary === true) {
       await req.app.locals.db.query(
         'UPDATE contacts SET is_primary = false WHERE customer_id = $1',
         [customerId]
@@ -277,7 +278,7 @@ router.post('/:customerId/contacts', [
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) 
        RETURNING *`,
       [customerId, first_name, last_name, email || null, phone || null, position || null, 
-       department || null, is_primary || false, notes || null]
+       department || null, isPrimary, notes || null]
     );
 
     res.status(201).json({
@@ -299,7 +300,7 @@ router.put('/:customerId/contacts/:contactId', [
   body('phone').optional().isLength({ max: 50 }).withMessage('Phone must be 50 characters or less'),
   body('position').optional().isLength({ max: 100 }).withMessage('Position must be 100 characters or less'),
   body('department').optional().isLength({ max: 100 }).withMessage('Department must be 100 characters or less'),
-  body('is_primary').optional().isBoolean().withMessage('is_primary must be a boolean'),
+  body('is_primary').optional().toBoolean().isBoolean().withMessage('is_primary must be a boolean'),
   body('notes').optional().isLength({ max: 1000 }).withMessage('Notes must be 1000 characters or less')
 ], async (req, res) => {
   const errors = validationResult(req);
@@ -316,9 +317,10 @@ router.put('/:customerId/contacts/:contactId', [
     }
 
     const { first_name, last_name, email, phone, position, department, is_primary, notes } = req.body;
+    const isPrimary = typeof is_primary === 'boolean' ? is_primary : false;
 
     // If this is being set as primary, unset other primary contacts
-    if (is_primary) {
+    if (isPrimary === true) {
       await req.app.locals.db.query(
         'UPDATE contacts SET is_primary = false WHERE customer_id = $1 AND id != $2',
         [customerId, contactId]
@@ -332,7 +334,7 @@ router.put('/:customerId/contacts/:contactId', [
        WHERE id = $9 AND customer_id = $10
        RETURNING *`,
       [first_name, last_name, email || null, phone || null, position || null, 
-       department || null, is_primary || false, notes || null, contactId, customerId]
+       department || null, isPrimary, notes || null, contactId, customerId]
     );
 
     if (result.rows.length === 0) {
