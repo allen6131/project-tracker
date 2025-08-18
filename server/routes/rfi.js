@@ -2,6 +2,7 @@ const express = require('express');
 const { body, validationResult } = require('express-validator');
 const { authenticateToken } = require('../middleware/auth');
 const EmailService = require('../services/emailService');
+const PDFService = require('../services/pdfService');
 const router = express.Router();
 
 // POST /api/rfi/create - Create RFI (draft or send immediately)
@@ -382,5 +383,135 @@ router.get('/project/:projectId', authenticateToken, async (req, res) => {
     res.status(500).json({ message: 'Internal server error' });
   }
 });
+
+// GET /api/rfi - Global RFI listing with basic pagination
+router.get('/', authenticateToken, async (req, res) => {
+  try {
+    const page = parseInt(req.query.page) || 1;
+    const limit = parseInt(req.query.limit) || 10;
+    const offset = (page - 1) * limit;
+    const search = (req.query.search || '').trim();
+    const status = (req.query.status || '').trim();
+
+    const where = [];
+    const params = [];
+    const countParams = [];
+
+    if (search) {
+      where.push(`(r.subject ILIKE $${params.length + 1} OR r.message ILIKE $${params.length + 1})`);
+      params.push(`%${search}%`);
+      countParams.push(`%${search}%`);
+    }
+    if (status && ['draft','sent','responded','closed','failed'].includes(status)) {
+      where.push(`r.status = $${params.length + 1}`);
+      params.push(status);
+      countParams.push(status);
+    }
+
+    let baseQuery = `
+      FROM rfis r
+      LEFT JOIN customers c ON r.customer_id = c.id
+      LEFT JOIN contacts co ON r.contact_id = co.id
+      LEFT JOIN users u ON r.sent_by = u.id
+      LEFT JOIN projects p ON r.project_id = p.id
+    `;
+    if (where.length) {
+      baseQuery += ' WHERE ' + where.join(' AND ');
+    }
+
+    const dataQuery = `
+      SELECT r.*, c.name as customer_name, co.first_name, co.last_name, co.email as contact_email,
+             u.username as sent_by_username, p.name as project_name ${baseQuery}
+      ORDER BY r.created_at DESC
+      LIMIT $${params.length + 1} OFFSET $${params.length + 2}
+    `;
+    const countQuery = `SELECT COUNT(*) ${baseQuery}`;
+
+    const [dataRes, countRes] = await Promise.all([
+      req.app.locals.db.query(dataQuery, [...params, limit, offset]),
+      req.app.locals.db.query(countQuery, countParams)
+    ]);
+
+    const total = parseInt(countRes.rows[0].count || '0', 10);
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+
+    res.json({
+      rfis: dataRes.rows,
+      pagination: {
+        currentPage: page,
+        totalPages,
+        totalRFIs: total,
+        hasNextPage: page < totalPages,
+        hasPrevPage: page > 1
+      }
+    });
+  } catch (error) {
+    console.error('Get RFIs error:', error);
+    res.status(500).json({ message: 'Internal server error' });
+  }
+});
+
+// GET /api/rfi/:id/pdf - Generate and stream RFI PDF
+router.get('/:id/pdf', authenticateToken, async (req, res) => {
+  try {
+    const rfiId = parseInt(req.params.id);
+    if (isNaN(rfiId)) return res.status(400).json({ message: 'Invalid RFI ID' });
+
+    const rfiRes = await req.app.locals.db.query(
+      `SELECT r.*, p.name as project_name, p.address as project_address,
+              c.name as customer_name, co.first_name, co.last_name,
+              u.username as sent_by_username
+       FROM rfis r
+       LEFT JOIN projects p ON r.project_id = p.id
+       LEFT JOIN customers c ON r.customer_id = c.id
+       LEFT JOIN contacts co ON r.contact_id = co.id
+       LEFT JOIN users u ON r.sent_by = u.id
+       WHERE r.id = $1`,
+      [rfiId]
+    );
+    if (rfiRes.rows.length === 0) return res.status(404).json({ message: 'RFI not found' });
+    const rfi = rfiRes.rows[0];
+
+    const pdf = await PDFService.generateRFIPDF(rfi, req.app.locals.db);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `inline; filename="rfi-${rfi.id}.pdf"`);
+    return res.send(pdf);
+  } catch (error) {
+    console.error('RFI PDF error:', error);
+    res.status(500).json({ message: 'Failed to generate RFI PDF' });
+  }
+});
+
+// GET /api/rfi/:id/download - Download RFI PDF as attachment
+router.get('/:id/download', authenticateToken, async (req, res) => {
+  try {
+    const rfiId = parseInt(req.params.id);
+    if (isNaN(rfiId)) return res.status(400).json({ message: 'Invalid RFI ID' });
+
+    const rfiRes = await req.app.locals.db.query(
+      `SELECT r.*, p.name as project_name, p.address as project_address,
+              c.name as customer_name, co.first_name, co.last_name,
+              u.username as sent_by_username
+       FROM rfis r
+       LEFT JOIN projects p ON r.project_id = p.id
+       LEFT JOIN customers c ON r.customer_id = c.id
+       LEFT JOIN contacts co ON r.contact_id = co.id
+       LEFT JOIN users u ON r.sent_by = u.id
+       WHERE r.id = $1`,
+      [rfiId]
+    );
+    if (rfiRes.rows.length === 0) return res.status(404).json({ message: 'RFI not found' });
+    const rfi = rfiRes.rows[0];
+
+    const pdf = await PDFService.generateRFIPDF(rfi, req.app.locals.db);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="rfi-${rfi.id}.pdf"`);
+    return res.send(pdf);
+  } catch (error) {
+    console.error('RFI PDF download error:', error);
+    res.status(500).json({ message: 'Failed to download RFI PDF' });
+  }
+});
+
 
 module.exports = router; 

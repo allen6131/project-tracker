@@ -248,7 +248,6 @@ class EmailService {
                 <p><strong>Estimate ID:</strong> #${estimate.id}</p>
                 <p><strong>Date:</strong> ${new Date(estimate.created_at).toLocaleDateString()}</p>
                 <p><strong>Status:</strong> <span class="status-badge status-${estimate.status}">${estimate.status.toUpperCase()}</span></p>
-                ${estimate.valid_until ? `<p><strong>Valid Until:</strong> ${new Date(estimate.valid_until).toLocaleDateString()}</p>` : ''}
               </div>
               <div style="text-align: right;">
                 <h3>From: ${senderName}</h3>

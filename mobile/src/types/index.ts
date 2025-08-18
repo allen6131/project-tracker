@@ -58,7 +58,8 @@ export interface Project {
   id: number;
   name: string;
   description: string;
-  status: 'bidding' | 'started' | 'active' | 'done';
+  status: string; // Dynamic status from company profile
+  project_type: 'custom-work' | 'service-call';
   address?: string;
   master_permit_number?: string;
   electrical_sub_permit?: string;
@@ -76,7 +77,7 @@ export interface Project {
 export interface CreateProjectRequest {
   name: string;
   description?: string;
-  status?: 'bidding' | 'started' | 'active' | 'done';
+  status?: string; // Dynamic status from company profile
   address?: string;
   permit_number?: string;
   customer_id?: number | null;
@@ -86,7 +87,7 @@ export interface CreateProjectRequest {
 export interface UpdateProjectRequest {
   name?: string;
   description?: string;
-  status?: 'bidding' | 'started' | 'active' | 'done';
+  status?: string; // Dynamic status from company profile
   address?: string;
   permit_number?: string;
   customer_id?: number | null;
@@ -252,11 +253,20 @@ export interface SimpleCustomersResponse {
 export interface EstimateItem {
   id?: number;
   estimate_id?: number;
+  item_type: 'material' | 'service' | 'custom';
+  material_id?: number;
+  service_id?: number;
   description: string;
   quantity: number;
+  unit: string;
   unit_price: number;
+  markup_percentage?: number;
   total_price?: number;
+  notes?: string;
   created_at?: string;
+  // For display purposes when linked to catalog items
+  material?: CatalogMaterial;
+  service?: Service;
 }
 
 export interface Estimate {
@@ -273,7 +283,6 @@ export interface Estimate {
   tax_rate: number;
   tax_amount: number;
   total_amount: number;
-  valid_until?: string | null;
   notes?: string;
   created_by: number;
   created_by_username?: string;
@@ -291,7 +300,6 @@ export interface CreateEstimateRequest {
   customer_phone?: string;
   customer_address?: string;
   tax_rate?: number;
-  valid_until?: string | null;
   notes?: string;
   items: EstimateItem[];
 }
@@ -306,8 +314,8 @@ export interface UpdateEstimateRequest {
   customer_phone?: string;
   customer_address?: string;
   tax_rate?: number;
-  valid_until?: string | null;
   notes?: string;
+  items?: EstimateItem[];
 }
 
 export interface EstimatesResponse {

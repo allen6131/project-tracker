@@ -350,6 +350,28 @@ router.put('/:customerId/contacts/:contactId', [
   }
 });
 
+// GET /api/customers/:customerId/contacts - Get all contacts for a customer
+router.get('/:customerId/contacts', async (req, res) => {
+  try {
+    const customerId = parseInt(req.params.customerId);
+    
+    if (isNaN(customerId)) {
+      return res.status(400).json({ message: 'Invalid customer ID' });
+    }
+
+    const result = await req.app.locals.db.query(
+      'SELECT * FROM contacts WHERE customer_id = $1 ORDER BY is_primary DESC, first_name ASC',
+      [customerId]
+    );
+
+    res.json({ contacts: result.rows });
+
+  } catch (error) {
+    console.error('Get customer contacts error:', error);
+    res.status(500).json({ message: 'Internal server error' });
+  }
+});
+
 // DELETE /api/customers/:customerId/contacts/:contactId - Delete contact
 router.delete('/:customerId/contacts/:contactId', async (req, res) => {
   try {

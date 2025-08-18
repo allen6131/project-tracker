@@ -9,6 +9,57 @@ const fs = require('fs');
 
 const router = express.Router();
 
+// Helpers to sync documents/PDFs into project_files and ensure folders
+async function ensureProjectFolder(db, projectId, folderName) {
+  const existing = await db.query(
+    'SELECT id FROM project_folders WHERE project_id = $1 AND name = $2',
+    [projectId, folderName]
+  );
+  if (existing.rows.length > 0) return existing.rows[0].id;
+  const created = await db.query(
+    'INSERT INTO project_folders (project_id, name, is_default) VALUES ($1, $2, false) RETURNING id',
+    [projectId, folderName]
+  );
+  return created.rows[0].id;
+}
+
+async function upsertProjectFile(db, {
+  projectId,
+  filePath,
+  originalName,
+  mimeType,
+  uploadedBy,
+  folderName
+}) {
+  try {
+    if (!projectId || !filePath) return;
+    const stats = fs.existsSync(filePath) ? fs.statSync(filePath) : null;
+    const storedName = path.basename(filePath);
+    const folderId = await ensureProjectFolder(db, projectId, folderName);
+
+    // Check if record already exists for this exact file path
+    const existing = await db.query(
+      'SELECT id FROM project_files WHERE project_id = $1 AND file_path = $2',
+      [projectId, filePath]
+    );
+    if (existing.rows.length > 0) {
+      await db.query(
+        'UPDATE project_files SET original_name = $1, stored_name = $2, file_type = $3, file_size = $4, folder_id = $5, updated_at = CURRENT_TIMESTAMP WHERE id = $6',
+        [originalName || storedName, storedName, mimeType || 'application/octet-stream', stats ? stats.size : 0, folderId, existing.rows[0].id]
+      );
+      return existing.rows[0].id;
+    }
+    const inserted = await db.query(
+      `INSERT INTO project_files (project_id, original_name, stored_name, file_path, file_type, file_size, is_public, uploaded_by, folder_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
+      [projectId, originalName || storedName, storedName, filePath, mimeType || 'application/octet-stream', stats ? stats.size : 0, true, uploadedBy || null, folderId]
+    );
+    return inserted.rows[0].id;
+  } catch (e) {
+    console.warn('upsertProjectFile failed:', e.message);
+  }
+}
+
 // Multer storage configuration for estimate documents
 const storage = multer.diskStorage({
   destination: (req, file, cb) => {
@@ -62,7 +113,17 @@ router.get('/', async (req, res) => {
 
     let query = `
       SELECT e.*, u.username as created_by_username, p.name as project_name, 
-             c.name as customer_name
+             c.name as customer_name,
+             COALESCE(
+               (SELECT SUM(i.total_amount) 
+                FROM invoices i 
+                WHERE i.estimate_id = e.id), 0
+             ) as total_invoiced,
+             COALESCE(
+               (SELECT SUM(i.total_amount) 
+                FROM invoices i 
+                WHERE i.estimate_id = e.id AND i.status = 'paid'), 0
+             ) as total_paid
       FROM estimates e
       LEFT JOIN users u ON e.created_by = u.id
       LEFT JOIN projects p ON e.project_id = p.id
@@ -115,7 +176,9 @@ router.get('/', async (req, res) => {
     // Convert decimal values to numbers for each estimate
     const estimates = estimatesResult.rows.map(estimate => ({
       ...estimate,
-      total_amount: parseFloat(estimate.total_amount) || 0
+      total_amount: parseFloat(estimate.total_amount) || 0,
+      total_invoiced: parseFloat(estimate.total_invoiced) || 0,
+      total_paid: parseFloat(estimate.total_paid) || 0
     }));
 
     res.json({
@@ -135,9 +198,10 @@ router.get('/', async (req, res) => {
   }
 });
 
-// POST /api/estimates - Create new estimate with document upload
-router.post('/', upload.single('document'), [
+// POST /api/estimates - Create new estimate
+router.post('/', [
   body('title')
+    .optional({ values: 'falsy' })
     .trim()
     .isLength({ min: 1, max: 255 })
     .withMessage('Title must be between 1 and 255 characters'),
@@ -149,32 +213,65 @@ router.post('/', upload.single('document'), [
   body('project_id')
     .isInt()
     .withMessage('Project ID is required and must be a valid integer'),
-  body('total_amount')
-    .isFloat({ min: 0 })
-    .withMessage('Total amount is required and must be 0 or greater'),
   body('notes')
     .optional()
     .trim()
     .isLength({ max: 1000 })
-    .withMessage('Notes must not exceed 1000 characters')
+    .withMessage('Notes must not exceed 1000 characters'),
+  body('items')
+    .optional()
+    .isArray()
+    .withMessage('Items must be an array'),
+  body('items.*.item_type')
+    .optional()
+    .isIn(['material', 'service', 'custom'])
+    .withMessage('Item type must be material, service, or custom'),
+  body('items.*.material_id')
+    .optional()
+    .isInt()
+    .withMessage('Material ID must be a valid integer'),
+  body('items.*.service_id')
+    .optional()
+    .isInt()
+    .withMessage('Service ID must be a valid integer'),
+  body('items.*.description')
+    .optional()
+    .trim()
+    .isLength({ min: 1 })
+    .withMessage('Item description is required'),
+  body('items.*.quantity')
+    .optional()
+    .isFloat({ min: 0.01 })
+    .withMessage('Item quantity must be greater than 0'),
+  body('items.*.unit')
+    .optional()
+    .trim()
+    .isLength({ min: 1 })
+    .withMessage('Item unit is required'),
+  body('items.*.unit_price')
+    .optional()
+    .isFloat({ min: 0 })
+    .withMessage('Item unit price must be 0 or greater'),
+  body('items.*.markup_percentage')
+    .optional()
+    .isFloat({ min: 0, max: 1000 })
+    .withMessage('Markup percentage must be between 0 and 1000'),
+  body('items.*.notes')
+    .optional()
+    .trim()
+    .isLength({ max: 500 })
+    .withMessage('Item notes must not exceed 500 characters'),
+  body('total_amount')
+    .optional()
+    .isFloat({ min: 0 })
+    .withMessage('Total amount must be 0 or greater')
 ], async (req, res) => {
   try {
     const errors = validationResult(req);
     if (!errors.isEmpty()) {
-      // Clean up uploaded file if validation fails
-      if (req.file) {
-        fs.unlink(req.file.path, () => {});
-      }
       return res.status(400).json({
         message: 'Validation failed',
         errors: errors.array()
-      });
-    }
-
-    // Require document upload
-    if (!req.file) {
-      return res.status(400).json({
-        message: 'Document upload is required for estimates'
       });
     }
 
@@ -183,7 +280,8 @@ router.post('/', upload.single('document'), [
       description = '', 
       project_id,
       total_amount,
-      notes = ''
+      notes = '',
+      items = []
     } = req.body;
 
     // Validate project exists
@@ -193,26 +291,112 @@ router.post('/', upload.single('document'), [
     );
     
     if (projectCheck.rows.length === 0) {
-      // Clean up uploaded file
-      if (req.file) {
-        fs.unlink(req.file.path, () => {});
-      }
       return res.status(400).json({ message: 'Invalid project ID' });
     }
+
+    // Generate estimate title if not provided
+    const finalTitle = title || `Estimate for ${projectCheck.rows[0].name}`;
+
+    // Calculate totals from items or use provided total_amount
+    let calculatedTotal = 0;
+    const processedItems = [];
+
+    if (items && items.length > 0) {
+      for (const item of items) {
+        const quantity = parseFloat(item.quantity) || 0;
+        const unitPrice = parseFloat(item.unit_price) || 0;
+        const markupPercentage = parseFloat(item.markup_percentage) || 0;
+        const baseTotal = quantity * unitPrice;
+        const totalWithMarkup = baseTotal * (1 + (markupPercentage / 100));
+        
+        calculatedTotal += totalWithMarkup;
+        
+        processedItems.push({
+          ...item,
+          quantity,
+          unit_price: unitPrice,
+          markup_percentage: markupPercentage,
+          total_price: totalWithMarkup
+        });
+      }
+    }
+
+    const finalTotalAmount = calculatedTotal > 0 ? calculatedTotal : (total_amount || 0);
 
     // Create estimate
     const estimateResult = await req.app.locals.db.query(
       `INSERT INTO estimates (
-        title, description, project_id, total_amount, document_path, notes, created_by
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
-      [title, description, project_id, total_amount, req.file.path, notes, req.user.userId]
+        title, description, project_id, total_amount, notes, created_by
+      ) VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+      [finalTitle, description, project_id, finalTotalAmount, notes, req.user.userId]
     );
+
+    const estimateId = estimateResult.rows[0].id;
+
+    // Create estimate items (materials, services, and custom items all go into estimate_items table)
+    for (const item of processedItems) {
+      await req.app.locals.db.query(
+        `INSERT INTO estimate_items 
+         (estimate_id, item_type, material_id, service_id, description, quantity, unit, unit_price, markup_percentage, total_price, notes) 
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+        [
+          estimateId, 
+          item.item_type || 'custom',
+          item.material_id || null,
+          item.service_id || null,
+          item.description, 
+          item.quantity, 
+          item.unit || 'each',
+          item.unit_price, 
+          item.markup_percentage || 0,
+          item.total_price,
+          item.notes || null
+        ]
+      );
+    }
 
     const estimate = {
       ...estimateResult.rows[0],
       total_amount: parseFloat(estimateResult.rows[0].total_amount) || 0,
       project_name: projectCheck.rows[0].name
     };
+
+    // Get the items we just created
+    try {
+      const itemsRes = await req.app.locals.db.query(
+        `SELECT ei.*, 
+                m.name as material_name, m.category as material_category, m.supplier as material_supplier,
+                s.name as service_name, s.category as service_category
+         FROM estimate_items ei
+         LEFT JOIN global_materials_catalog m ON ei.material_id = m.id
+         LEFT JOIN services s ON ei.service_id = s.id
+         WHERE ei.estimate_id = $1 
+         ORDER BY ei.id`,
+        [estimateId]
+      );
+      estimate.items = itemsRes.rows.map(item => ({
+        ...item,
+        quantity: parseFloat(item.quantity) || 0,
+        unit_price: parseFloat(item.unit_price) || 0,
+        markup_percentage: parseFloat(item.markup_percentage) || 0,
+        total_price: parseFloat(item.total_price) || 0,
+        // Include catalog item details for display
+        material: item.material_id ? {
+          id: item.material_id,
+          name: item.material_name,
+          category: item.material_category,
+          supplier: item.material_supplier
+        } : undefined,
+        service: item.service_id ? {
+          id: item.service_id,
+          name: item.service_name,
+          category: item.service_category
+        } : undefined
+      }));
+    } catch (itemsError) {
+      console.warn('Failed to load estimate items after creation:', itemsError);
+      estimate.items = [];
+    }
 
     // Generate PDF after creating estimate
     try {
@@ -269,7 +453,7 @@ router.post('/', upload.single('document'), [
   }
 });
 
-// GET /api/estimates/:id - Get specific estimate
+// GET /api/estimates/:id - Get specific estimate (with optional items if present)
 router.get('/:id', async (req, res) => {
   try {
     const estimateId = parseInt(req.params.id);
@@ -280,7 +464,17 @@ router.get('/:id', async (req, res) => {
 
     const result = await req.app.locals.db.query(
       `SELECT e.*, u.username as created_by_username, p.name as project_name,
-              c.name as customer_name
+              c.name as customer_name,
+              COALESCE(
+                (SELECT SUM(i.total_amount) 
+                 FROM invoices i 
+                 WHERE i.estimate_id = e.id), 0
+              ) as total_invoiced,
+              COALESCE(
+                (SELECT SUM(i.total_amount) 
+                 FROM invoices i 
+                 WHERE i.estimate_id = e.id AND i.status = 'paid'), 0
+              ) as total_paid
        FROM estimates e
        LEFT JOIN users u ON e.created_by = u.id
        LEFT JOIN projects p ON e.project_id = p.id
@@ -295,10 +489,30 @@ router.get('/:id', async (req, res) => {
 
     const estimate = {
       ...result.rows[0],
-      total_amount: parseFloat(result.rows[0].total_amount) || 0
+      total_amount: parseFloat(result.rows[0].total_amount) || 0,
+      total_invoiced: parseFloat(result.rows[0].total_invoiced) || 0,
+      total_paid: parseFloat(result.rows[0].total_paid) || 0
     };
 
-    res.json({ estimate });
+    // Compute a web-accessible URL for the attached document if present
+    if (estimate.document_path) {
+      try {
+        const idx = String(estimate.document_path).indexOf('uploads/');
+        if (idx >= 0) {
+          const rel = String(estimate.document_path).slice(idx);
+          estimate.document_url = '/' + rel.replace(/^\/+/, '');
+        }
+      } catch (_) {}
+    }
+
+    // Get estimate with all components using helper function
+    const fullEstimate = await getEstimateWithAllComponents(req.app.locals.db, estimateId);
+    
+    if (!fullEstimate) {
+      return res.status(404).json({ message: 'Estimate not found' });
+    }
+
+    res.json({ estimate: fullEstimate });
 
   } catch (error) {
     console.error('Get estimate error:', error);
@@ -307,7 +521,7 @@ router.get('/:id', async (req, res) => {
 });
 
 // PUT /api/estimates/:id - Update estimate
-router.put('/:id', upload.single('document'), [
+router.put('/:id', [
   body('title')
     .optional()
     .trim()
@@ -330,7 +544,51 @@ router.put('/:id', upload.single('document'), [
     .optional()
     .trim()
     .isLength({ max: 1000 })
-    .withMessage('Notes must not exceed 1000 characters')
+    .withMessage('Notes must not exceed 1000 characters'),
+  // Optional items validation for back-compat (only if provided and table exists)
+  body('items')
+    .optional()
+    .isArray({ min: 1 })
+    .withMessage('Items must be a non-empty array when provided'),
+  body('items.*.item_type')
+    .optional()
+    .isIn(['material', 'service', 'custom'])
+    .withMessage('Item type must be material, service, or custom'),
+  body('items.*.material_id')
+    .optional()
+    .isInt()
+    .withMessage('Material ID must be a valid integer'),
+  body('items.*.service_id')
+    .optional()
+    .isInt()
+    .withMessage('Service ID must be a valid integer'),
+  body('items.*.description')
+    .optional()
+    .trim()
+    .isLength({ min: 1 })
+    .withMessage('Item description is required'),
+  body('items.*.quantity')
+    .optional()
+    .isFloat({ min: 0.01 })
+    .withMessage('Item quantity must be greater than 0'),
+  body('items.*.unit')
+    .optional()
+    .trim()
+    .isLength({ min: 1 })
+    .withMessage('Item unit is required'),
+  body('items.*.unit_price')
+    .optional()
+    .isFloat({ min: 0 })
+    .withMessage('Item unit price must be 0 or greater'),
+  body('items.*.markup_percentage')
+    .optional()
+    .isFloat({ min: 0, max: 1000 })
+    .withMessage('Markup percentage must be between 0 and 1000'),
+  body('items.*.notes')
+    .optional()
+    .trim()
+    .isLength({ max: 500 })
+    .withMessage('Item notes must not exceed 500 characters')
 ], async (req, res) => {
   try {
     const errors = validationResult(req);
@@ -376,46 +634,146 @@ router.put('/:id', upload.single('document'), [
       }
     });
 
-    // Handle document update
-    if (req.file) {
-      // Delete old document if it exists
-      const oldDocumentPath = currentEstimate.rows[0].document_path;
-      if (oldDocumentPath && fs.existsSync(oldDocumentPath)) {
-        fs.unlink(oldDocumentPath, () => {});
-      }
-      updates.document_path = req.file.path;
-    }
+    // Document attachments removed — ignore any files
 
-    if (Object.keys(updates).length === 0) {
-      if (req.file) {
-        fs.unlink(req.file.path, () => {});
-      }
+    if (Object.keys(updates).length === 0 && !req.body.items && !req.file) {
+      // No document handling
       return res.status(400).json({ message: 'No valid fields to update' });
     }
 
-    // Build dynamic query
-    const setClause = Object.keys(updates).map((key, index) => `${key} = $${index + 1}`).join(', ');
-    const values = Object.values(updates);
-    values.push(estimateId);
+    // If items provided, try to upsert into estimate_items within a transaction
+    const providedItems = Array.isArray(req.body.items) ? req.body.items : null;
+    if (providedItems) {
+      const client = await req.app.locals.db.connect();
+      try {
+        await client.query('BEGIN');
 
-    const query = `
-      UPDATE estimates 
-      SET ${setClause}, updated_at = CURRENT_TIMESTAMP 
-      WHERE id = $${values.length} 
-      RETURNING *
-    `;
+        // Check table presence; if missing, skip items processing but still update header
+        const itemsCheck = await client.query(`SELECT to_regclass('public.estimate_items') AS exists`);
+        const exists = itemsCheck.rows[0]?.exists;
 
-    const result = await req.app.locals.db.query(query, values);
+        // Update header
+        const setClause = Object.keys(updates).map((key, index) => `${key} = $${index + 1}`).join(', ');
+        const values = Object.values(updates);
+        values.push(estimateId);
+        const headerQuery = `
+          UPDATE estimates 
+          SET ${setClause}, updated_at = CURRENT_TIMESTAMP 
+          WHERE id = $${values.length} 
+          RETURNING *
+        `;
+        const headerRes = await client.query(headerQuery, values);
+        if (headerRes.rows.length === 0) {
+          await client.query('ROLLBACK');
+          if (req.file) fs.unlink(req.file.path, () => {});
+          return res.status(404).json({ message: 'Estimate not found' });
+        }
 
+        if (exists) {
+          await client.query('DELETE FROM estimate_items WHERE estimate_id = $1', [estimateId]);
+          for (const item of providedItems) {
+            const quantity = parseFloat(item.quantity);
+            const unitPrice = parseFloat(item.unit_price);
+            const markupPercentage = parseFloat(item.markup_percentage) || 0;
+            const totalPrice = quantity * unitPrice;
+            const itemType = item.item_type || 'custom';
+            const unit = item.unit || 'each';
+            
+            await client.query(
+              `INSERT INTO estimate_items 
+               (estimate_id, item_type, material_id, service_id, description, quantity, unit, unit_price, markup_percentage, total_price, notes) 
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+              [
+                estimateId, 
+                itemType,
+                item.material_id || null,
+                item.service_id || null,
+                item.description, 
+                quantity, 
+                unit,
+                unitPrice, 
+                markupPercentage,
+                totalPrice,
+                item.notes || null
+              ]
+            );
+          }
+        }
+
+        await client.query('COMMIT');
+      } catch (txErr) {
+        await client.query('ROLLBACK');
+        console.error('Failed to update estimate items:', txErr);
+        if (req.file) fs.unlink(req.file.path, () => {});
+        return res.status(500).json({ message: 'Failed to update estimate' });
+      } finally {
+        client.release();
+      }
+    } else {
+      // Header-only update
+      const setClause = Object.keys(updates).length > 0 ? Object.keys(updates).map((key, index) => `${key} = $${index + 1}`).join(', ') : 'updated_at = CURRENT_TIMESTAMP';
+      const values = Object.values(updates);
+      values.push(estimateId);
+      const query = `
+        UPDATE estimates 
+        SET ${setClause}${Object.keys(updates).length > 0 ? ', updated_at = CURRENT_TIMESTAMP' : ''}
+        WHERE id = $${values.length} 
+        RETURNING *
+      `;
+      await req.app.locals.db.query(query, values);
+    }
+
+    // Return fresh copy
+    const fresh = await req.app.locals.db.query(
+      `SELECT e.*, u.username as created_by_username, p.name as project_name
+       FROM estimates e
+       LEFT JOIN users u ON e.created_by = u.id
+       LEFT JOIN projects p ON e.project_id = p.id
+       WHERE e.id = $1`,
+      [estimateId]
+    );
     const estimate = {
-      ...result.rows[0],
-      total_amount: parseFloat(result.rows[0].total_amount) || 0
+      ...fresh.rows[0],
+      total_amount: parseFloat(fresh.rows[0].total_amount) || 0
     };
 
-    res.json({
-      message: 'Estimate updated successfully',
-      estimate
-    });
+    try {
+      const itemsCheck = await req.app.locals.db.query(`SELECT to_regclass('public.estimate_items') AS exists`);
+      if (itemsCheck.rows[0]?.exists) {
+        const itemsRes = await req.app.locals.db.query(
+          `SELECT ei.*, 
+                  m.name as material_name, m.category as material_category, m.supplier as material_supplier,
+                  s.name as service_name, s.category as service_category
+           FROM estimate_items ei
+           LEFT JOIN global_materials_catalog m ON ei.material_id = m.id
+           LEFT JOIN services s ON ei.service_id = s.id
+           WHERE ei.estimate_id = $1 
+           ORDER BY ei.id`, 
+          [estimateId]
+        );
+        estimate.items = itemsRes.rows.map(item => ({
+          ...item,
+          quantity: parseFloat(item.quantity) || 0,
+          unit_price: parseFloat(item.unit_price) || 0,
+          markup_percentage: parseFloat(item.markup_percentage) || 0,
+          total_price: parseFloat(item.total_price) || 0,
+          // Include catalog item details for display
+          material: item.material_id ? {
+            id: item.material_id,
+            name: item.material_name,
+            category: item.material_category,
+            supplier: item.material_supplier
+          } : undefined,
+          service: item.service_id ? {
+            id: item.service_id,
+            name: item.service_name,
+            category: item.service_category
+          } : undefined
+        }));
+      }
+    } catch (_) {}
+
+    res.json({ message: 'Estimate updated successfully', estimate });
 
   } catch (error) {
     console.error('Update estimate error:', error);
@@ -560,12 +918,28 @@ router.get('/:id/download', async (req, res) => {
       const pdfPath = path.join(estimatesDir, `estimate-${estimate.id}.pdf`);
       fs.writeFileSync(pdfPath, pdfBuffer);
       
-      // Update estimate with PDF path if it doesn't have a document_path
-      if (!estimate.document_path) {
-        await req.app.locals.db.query(
-          'UPDATE estimates SET pdf_path = $1 WHERE id = $2',
-          [pdfPath, estimate.id]
-        );
+      // Update estimate with PDF path
+      await req.app.locals.db.query(
+        'UPDATE estimates SET pdf_path = $1 WHERE id = $2',
+        [pdfPath, estimate.id]
+      );
+
+      // Record both uploaded document and generated PDF into Files system
+      try {
+        const uploadedBy = req.user?.userId || null;
+        const projectId = project_id;
+        if (pdfPath) {
+          await upsertProjectFile(req.app.locals.db, {
+            projectId,
+            filePath: pdfPath,
+            originalName: `estimate-${estimate.id}.pdf`,
+            mimeType: 'application/pdf',
+            uploadedBy,
+            folderName: 'Estimates'
+          });
+        }
+      } catch (fileErr) {
+        console.warn('Failed to index estimate files:', fileErr.message);
       }
       
       const downloadName = `${estimate.title.replace(/[^a-zA-Z0-9]/g, '_')}_estimate.pdf`;
@@ -1017,7 +1391,17 @@ router.get('/project/:projectId', async (req, res) => {
 
     const estimatesResult = await req.app.locals.db.query(
       `SELECT e.*, u.username as created_by_username, p.name as project_name,
-              c.name as customer_name
+              c.name as customer_name,
+              COALESCE(
+                (SELECT SUM(i.total_amount) 
+                 FROM invoices i 
+                 WHERE i.estimate_id = e.id), 0
+              ) as total_invoiced,
+              COALESCE(
+                (SELECT SUM(i.total_amount) 
+                 FROM invoices i 
+                 WHERE i.estimate_id = e.id AND i.status = 'paid'), 0
+              ) as total_paid
        FROM estimates e
        LEFT JOIN users u ON e.created_by = u.id
        LEFT JOIN projects p ON e.project_id = p.id
@@ -1030,7 +1414,9 @@ router.get('/project/:projectId', async (req, res) => {
     // Convert decimal values to numbers for each estimate
     const estimates = estimatesResult.rows.map(estimate => ({
       ...estimate,
-      total_amount: parseFloat(estimate.total_amount) || 0
+      total_amount: parseFloat(estimate.total_amount) || 0,
+      total_invoiced: parseFloat(estimate.total_invoiced) || 0,
+      total_paid: parseFloat(estimate.total_paid) || 0
     }));
 
     res.json({ estimates });
@@ -1040,5 +1426,102 @@ router.get('/project/:projectId', async (req, res) => {
     res.status(500).json({ message: 'Internal server error' });
   }
 });
+
+// Helper function to get estimate with all components (items, materials, services)
+async function getEstimateWithAllComponents(db, estimateId) {
+  const estimateResult = await db.query(
+    `SELECT e.*, u.username as created_by_username, p.name as project_name,
+            c.name as customer_name,
+            COALESCE(
+              (SELECT SUM(i.total_amount) 
+               FROM invoices i 
+               WHERE i.estimate_id = e.id), 0
+            ) as total_invoiced,
+            COALESCE(
+              (SELECT SUM(i.total_amount) 
+               FROM invoices i 
+               WHERE i.estimate_id = e.id AND i.status = 'paid'), 0
+            ) as total_paid
+     FROM estimates e
+     LEFT JOIN users u ON e.created_by = u.id
+     LEFT JOIN projects p ON e.project_id = p.id
+     LEFT JOIN customers c ON p.customer_id = c.id
+     WHERE e.id = $1`,
+    [estimateId]
+  );
+
+  if (estimateResult.rows.length === 0) {
+    return null;
+  }
+
+  const estimate = estimateResult.rows[0];
+
+  // Convert decimal values to numbers
+  estimate.subtotal = parseFloat(estimate.subtotal) || 0;
+  estimate.tax_rate = parseFloat(estimate.tax_rate) || 0;
+  estimate.tax_amount = parseFloat(estimate.tax_amount) || 0;
+  estimate.total_amount = parseFloat(estimate.total_amount) || 0;
+  estimate.total_invoiced = parseFloat(estimate.total_invoiced) || 0;
+  estimate.total_paid = parseFloat(estimate.total_paid) || 0;
+
+  // Get estimate items
+  try {
+    const itemsResult = await db.query(
+      'SELECT * FROM estimate_items WHERE estimate_id = $1 ORDER BY id',
+      [estimateId]
+    );
+    estimate.items = itemsResult.rows.map(item => ({
+      ...item,
+      quantity: parseFloat(item.quantity) || 0,
+      unit_price: parseFloat(item.unit_price) || 0,
+      total_price: parseFloat(item.total_price) || 0
+    }));
+  } catch (error) {
+    console.log('estimate_items table may not exist yet, skipping items');
+    estimate.items = [];
+  }
+
+  // Get estimate materials
+  try {
+    const materialsResult = await db.query(
+      `SELECT em.*, gmc.name as catalog_name, gmc.part_number 
+       FROM estimate_materials em
+       LEFT JOIN global_materials_catalog gmc ON em.catalog_material_id = gmc.id
+       WHERE em.estimate_id = $1 ORDER BY em.id`,
+      [estimateId]
+    );
+    estimate.materials = materialsResult.rows.map(material => ({
+      ...material,
+      quantity: parseFloat(material.quantity) || 0,
+      unit_cost: parseFloat(material.unit_cost) || 0,
+      total_cost: parseFloat(material.total_cost) || 0
+    }));
+  } catch (error) {
+    console.log('estimate_materials table may not exist yet, skipping materials');
+    estimate.materials = [];
+  }
+
+  // Get estimate services
+  try {
+    const servicesResult = await db.query(
+      `SELECT es.*, s.name as service_name, s.category 
+       FROM estimate_services es
+       LEFT JOIN services s ON es.service_id = s.id
+       WHERE es.estimate_id = $1 ORDER BY es.id`,
+      [estimateId]
+    );
+    estimate.services = servicesResult.rows.map(service => ({
+      ...service,
+      quantity: parseFloat(service.quantity) || 0,
+      unit_rate: parseFloat(service.unit_rate) || 0,
+      total_cost: parseFloat(service.total_cost) || 0
+    }));
+  } catch (error) {
+    console.log('estimate_services table may not exist yet, skipping services');
+    estimate.services = [];
+  }
+
+  return estimate;
+}
 
 module.exports = router; 

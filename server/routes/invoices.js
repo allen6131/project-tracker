@@ -7,6 +7,57 @@ const fs = require('fs');
 
 const router = express.Router();
 
+// Helpers to sync PDFs into project_files and ensure folders
+async function ensureProjectFolder(db, projectId, folderName) {
+  const existing = await db.query(
+    'SELECT id FROM project_folders WHERE project_id = $1 AND name = $2',
+    [projectId, folderName]
+  );
+  if (existing.rows.length > 0) return existing.rows[0].id;
+  const created = await db.query(
+    'INSERT INTO project_folders (project_id, name, is_default) VALUES ($1, $2, false) RETURNING id',
+    [projectId, folderName]
+  );
+  return created.rows[0].id;
+}
+
+async function upsertProjectFile(db, {
+  projectId,
+  filePath,
+  originalName,
+  mimeType,
+  uploadedBy,
+  folderName
+}) {
+  try {
+    if (!projectId || !filePath) return;
+    const stats = fs.existsSync(filePath) ? fs.statSync(filePath) : null;
+    const storedName = path.basename(filePath);
+    const folderId = await ensureProjectFolder(db, projectId, folderName);
+
+    // Check if record already exists for this exact file path
+    const existing = await db.query(
+      'SELECT id FROM project_files WHERE project_id = $1 AND file_path = $2',
+      [projectId, filePath]
+    );
+    if (existing.rows.length > 0) {
+      await db.query(
+        'UPDATE project_files SET original_name = $1, stored_name = $2, file_type = $3, file_size = $4, folder_id = $5, updated_at = CURRENT_TIMESTAMP WHERE id = $6',
+        [originalName || storedName, storedName, mimeType || 'application/octet-stream', stats ? stats.size : 0, folderId, existing.rows[0].id]
+      );
+      return existing.rows[0].id;
+    }
+    const inserted = await db.query(
+      `INSERT INTO project_files (project_id, original_name, stored_name, file_path, file_type, file_size, is_public, uploaded_by, folder_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
+      [projectId, originalName || storedName, storedName, filePath, mimeType || 'application/octet-stream', stats ? stats.size : 0, true, uploadedBy || null, folderId]
+    );
+    return inserted.rows[0].id;
+  } catch (e) {
+    console.warn('upsertProjectFile failed:', e.message);
+  }
+}
+
 // Apply authentication to all routes
 router.use(authenticateToken);
 router.use(requireActive);
@@ -21,7 +72,8 @@ router.get('/', async (req, res) => {
     const status = req.query.status || '';
 
     let query = `
-      SELECT i.*, u.username as created_by_username, c.name as customer_name,
+      SELECT i.*, u.username as created_by_username, 
+             COALESCE(i.customer_name, c.name) as customer_name,
              e.title as estimate_title, p.name as project_name
       FROM invoices i
       LEFT JOIN users u ON i.created_by = u.id
@@ -95,6 +147,7 @@ router.get('/', async (req, res) => {
 // POST /api/invoices - Create new invoice
 router.post('/', [
   body('title')
+    .optional({ values: 'falsy' })
     .trim()
     .isLength({ min: 1, max: 255 })
     .withMessage('Title must be between 1 and 255 characters'),
@@ -156,8 +209,16 @@ router.post('/', [
 
     // Generate invoice number
     const invoiceNumber = await generateInvoiceNumber(req.app.locals.db);
+    
+    // Auto-generate title if not provided
+    const finalTitle = title && title.trim() ? title.trim() : `Invoice ${invoiceNumber}`;
 
-    // Validate customer exists if provided
+    // Validate customer exists if provided and populate customer info
+    let finalCustomerName = customer_name;
+    let finalCustomerEmail = customer_email;
+    let finalCustomerPhone = customer_phone;
+    let finalCustomerAddress = customer_address;
+    
     if (customer_id) {
       const customerCheck = await req.app.locals.db.query(
         'SELECT id, name, email, phone, address FROM customers WHERE id = $1',
@@ -166,6 +227,13 @@ router.post('/', [
       if (customerCheck.rows.length === 0) {
         return res.status(400).json({ message: 'Invalid customer ID' });
       }
+      
+      // Use customer data from database if not provided in request
+      const customer = customerCheck.rows[0];
+      finalCustomerName = customer_name || customer.name;
+      finalCustomerEmail = customer_email || customer.email;
+      finalCustomerPhone = customer_phone || customer.phone;
+      finalCustomerAddress = customer_address || customer.address;
     }
 
     // Validate estimate exists if provided
@@ -190,13 +258,28 @@ router.post('/', [
       }
     }
 
-    // Calculate totals
+    // Validate and process items
+    if (!items || items.length === 0) {
+      return res.status(400).json({ message: 'At least one invoice item is required' });
+    }
+    
+    // Filter out empty items and calculate totals
+    const validItems = items.filter(item => item.description && item.description.trim() !== '');
+    
+    if (validItems.length === 0) {
+      return res.status(400).json({ message: 'At least one item with a description is required' });
+    }
+    
     let subtotal = 0;
-    const processedItems = items.map(item => {
-      const totalPrice = parseFloat(item.quantity) * parseFloat(item.unit_price);
+    const processedItems = validItems.map(item => {
+      const quantity = parseFloat(item.quantity) || 0;
+      const unitPrice = parseFloat(item.unit_price) || 0;
+      const totalPrice = quantity * unitPrice;
       subtotal += totalPrice;
       return {
         ...item,
+        quantity,
+        unit_price: unitPrice,
         total_price: totalPrice
       };
     });
@@ -212,8 +295,8 @@ router.post('/', [
         tax_amount, total_amount, due_date, notes, created_by
       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) RETURNING *`,
       [
-        invoiceNumber, title, description, customer_id || null, customer_name, customer_email,
-        customer_phone, customer_address, estimate_id || null, project_id || null, subtotal, 
+        invoiceNumber, finalTitle, description, customer_id || null, finalCustomerName, finalCustomerEmail,
+        finalCustomerPhone, finalCustomerAddress, estimate_id || null, project_id || null, subtotal, 
         tax_rate, taxAmount, totalAmount, due_date || null, notes, req.user.userId
       ]
     );
@@ -477,7 +560,25 @@ router.put('/:id', [
   body('status')
     .optional()
     .isIn(['draft', 'sent', 'paid', 'overdue', 'cancelled'])
-    .withMessage('Status must be one of: draft, sent, paid, overdue, cancelled')
+    .withMessage('Status must be one of: draft, sent, paid, overdue, cancelled'),
+  // Optional items validation: if items provided, validate structure
+  body('items')
+    .optional()
+    .isArray({ min: 1 })
+    .withMessage('Items must be a non-empty array when provided'),
+  body('items.*.description')
+    .optional()
+    .trim()
+    .isLength({ min: 1 })
+    .withMessage('Item description is required'),
+  body('items.*.quantity')
+    .optional()
+    .isFloat({ min: 0.01 })
+    .withMessage('Item quantity must be greater than 0'),
+  body('items.*.unit_price')
+    .optional()
+    .isFloat({ min: 0 })
+    .withMessage('Item unit price must be 0 or greater')
 ], async (req, res) => {
   try {
     const errors = validationResult(req);
@@ -516,30 +617,81 @@ router.put('/:id', [
       return res.status(400).json({ message: 'No valid fields to update' });
     }
 
-    // Build dynamic query
-    const setClause = Object.keys(updates).map((key, index) => `${key} = $${index + 1}`).join(', ');
-    const values = Object.values(updates);
-    values.push(invoiceId);
+    // If items are provided, perform transactional update including items and totals
+    const providedItems = Array.isArray(req.body.items) ? req.body.items : null;
 
-    const query = `
-      UPDATE invoices 
-      SET ${setClause}, updated_at = CURRENT_TIMESTAMP 
-      WHERE id = $${values.length} 
-      RETURNING *
-    `;
+    if (providedItems) {
+      const client = await req.app.locals.db.connect();
+      try {
+        await client.query('BEGIN');
 
-    const result = await req.app.locals.db.query(query, values);
+        // Update invoice header fields first
+        const headerSetClause = Object.keys(updates).map((key, index) => `${key} = $${index + 1}`).join(', ');
+        const headerValues = Object.values(updates);
+        headerValues.push(invoiceId);
+        const headerQuery = `
+          UPDATE invoices 
+          SET ${headerSetClause}, updated_at = CURRENT_TIMESTAMP 
+          WHERE id = $${headerValues.length} 
+          RETURNING *
+        `;
+        const headerResult = await client.query(headerQuery, headerValues);
+        if (headerResult.rows.length === 0) {
+          await client.query('ROLLBACK');
+          return res.status(404).json({ message: 'Invoice not found' });
+        }
 
-    if (result.rows.length === 0) {
-      return res.status(404).json({ message: 'Invoice not found' });
+        // Replace items
+        await client.query('DELETE FROM invoice_items WHERE invoice_id = $1', [invoiceId]);
+        let subtotal = 0;
+        for (const item of providedItems) {
+          const quantity = parseFloat(item.quantity);
+          const unitPrice = parseFloat(item.unit_price);
+          const totalPrice = quantity * unitPrice;
+          subtotal += totalPrice;
+          await client.query(
+            'INSERT INTO invoice_items (invoice_id, description, quantity, unit_price, total_price) VALUES ($1, $2, $3, $4, $5)',
+            [invoiceId, item.description, quantity, unitPrice, totalPrice]
+          );
+        }
+
+        // Determine tax_rate to use (from updates if provided, otherwise current row)
+        const taxRate = updates.tax_rate !== undefined ? parseFloat(updates.tax_rate) : parseFloat(headerResult.rows[0].tax_rate) || 0;
+        const taxAmount = subtotal * (taxRate / 100);
+        const totalAmount = subtotal + taxAmount;
+
+        await client.query(
+          'UPDATE invoices SET subtotal = $1, tax_amount = $2, total_amount = $3, updated_at = CURRENT_TIMESTAMP WHERE id = $4',
+          [subtotal, taxAmount, totalAmount, invoiceId]
+        );
+
+        await client.query('COMMIT');
+      } catch (txError) {
+        await client.query('ROLLBACK');
+        console.error('Failed to update invoice items:', txError);
+        return res.status(500).json({ message: 'Failed to update invoice items' });
+      } finally {
+        client.release();
+      }
+    } else {
+      // Header-only update without touching items
+      const setClause = Object.keys(updates).map((key, index) => `${key} = $${index + 1}`).join(', ');
+      const values = Object.values(updates);
+      values.push(invoiceId);
+      const query = `
+        UPDATE invoices 
+        SET ${setClause}, updated_at = CURRENT_TIMESTAMP 
+        WHERE id = $${values.length} 
+        RETURNING *
+      `;
+      const result = await req.app.locals.db.query(query, values);
+      if (result.rows.length === 0) {
+        return res.status(404).json({ message: 'Invoice not found' });
+      }
     }
 
     const fullInvoice = await getInvoiceWithItems(req.app.locals.db, invoiceId);
-
-    res.json({
-      message: 'Invoice updated successfully',
-      invoice: fullInvoice
-    });
+    res.json({ message: 'Invoice updated successfully', invoice: fullInvoice });
 
   } catch (error) {
     console.error('Update invoice error:', error);
@@ -586,7 +738,8 @@ router.get('/project/:projectId', async (req, res) => {
     }
 
     const invoicesResult = await req.app.locals.db.query(
-      `SELECT i.*, u.username as created_by_username, c.name as customer_name,
+      `SELECT i.*, u.username as created_by_username, 
+              COALESCE(i.customer_name, c.name) as customer_name,
               e.title as estimate_title, p.name as project_name
        FROM invoices i
        LEFT JOIN users u ON i.created_by = u.id
@@ -618,12 +771,55 @@ router.get('/project/:projectId', async (req, res) => {
 // Helper function to generate invoice number
 async function generateInvoiceNumber(db) {
   const year = new Date().getFullYear();
-  const result = await db.query(
-    'SELECT COUNT(*) as count FROM invoices WHERE EXTRACT(YEAR FROM created_at) = $1',
-    [year]
-  );
-  const count = parseInt(result.rows[0].count);
-  return `INV-${year}-${String(count + 1).padStart(4, '0')}`;
+  const maxRetries = 5;
+  
+  for (let attempt = 0; attempt < maxRetries; attempt++) {
+    try {
+      // Find the highest invoice number for the current year
+      const result = await db.query(
+        `SELECT invoice_number FROM invoices 
+         WHERE invoice_number LIKE $1 
+         ORDER BY invoice_number DESC 
+         LIMIT 1`,
+        [`INV-${year}-%`]
+      );
+      
+      let nextNumber = 1;
+      
+      if (result.rows.length > 0) {
+        // Extract the number from the last invoice number (e.g., "INV-2024-0015" -> 15)
+        const lastInvoiceNumber = result.rows[0].invoice_number;
+        const lastNumberPart = lastInvoiceNumber.split('-')[2];
+        if (lastNumberPart && !isNaN(parseInt(lastNumberPart))) {
+          nextNumber = parseInt(lastNumberPart) + 1;
+        }
+      }
+      
+      const candidateNumber = `INV-${year}-${String(nextNumber).padStart(4, '0')}`;
+      
+      // Check if this number already exists (handles race conditions)
+      const existsCheck = await db.query(
+        'SELECT id FROM invoices WHERE invoice_number = $1',
+        [candidateNumber]
+      );
+      
+      if (existsCheck.rows.length === 0) {
+        return candidateNumber;
+      }
+      
+      // If number exists, wait a bit and retry
+      await new Promise(resolve => setTimeout(resolve, 10 * (attempt + 1)));
+      
+    } catch (error) {
+      console.error(`Invoice number generation attempt ${attempt + 1} failed:`, error);
+      if (attempt === maxRetries - 1) {
+        throw error;
+      }
+      await new Promise(resolve => setTimeout(resolve, 50 * (attempt + 1)));
+    }
+  }
+  
+  throw new Error('Failed to generate unique invoice number after multiple attempts');
 }
 
 // GET /api/invoices/:id/download - Download invoice PDF
@@ -767,6 +963,23 @@ router.post('/:id/regenerate-pdf', async (req, res) => {
         'UPDATE invoices SET pdf_path = $1 WHERE id = $2',
         [pdfPath, invoice.id]
       );
+
+      // Index generated PDF into Files under "Invoices" folder
+      try {
+        const projectId = invoice.project_id || null;
+        if (projectId) {
+          await upsertProjectFile(req.app.locals.db, {
+            projectId,
+            filePath: pdfPath,
+            originalName: `invoice-${invoice.id}.pdf`,
+            mimeType: 'application/pdf',
+            uploadedBy: req.user?.userId || null,
+            folderName: 'Invoices'
+          });
+        }
+      } catch (fileErr) {
+        console.warn('Failed to index invoice PDF:', fileErr.message);
+      }
       
       res.json({ message: 'PDF regenerated successfully', pdf_path: pdfPath });
     } catch (pdfError) {
@@ -783,7 +996,8 @@ router.post('/:id/regenerate-pdf', async (req, res) => {
 // Helper function to get invoice with items
 async function getInvoiceWithItems(db, invoiceId) {
   const invoiceResult = await db.query(
-    `SELECT i.*, u.username as created_by_username, c.name as customer_name,
+    `SELECT i.*, u.username as created_by_username, 
+            COALESCE(i.customer_name, c.name) as customer_name,
             e.title as estimate_title, p.name as project_name
      FROM invoices i
      LEFT JOIN users u ON i.created_by = u.id
@@ -805,6 +1019,17 @@ async function getInvoiceWithItems(db, invoiceId) {
   invoice.tax_rate = parseFloat(invoice.tax_rate) || 0;
   invoice.tax_amount = parseFloat(invoice.tax_amount) || 0;
   invoice.total_amount = parseFloat(invoice.total_amount) || 0;
+
+  // Map a web URL for pdf_path if present
+  if (invoice.pdf_path) {
+    try {
+      const idx = String(invoice.pdf_path).indexOf('uploads/');
+      if (idx >= 0) {
+        const rel = String(invoice.pdf_path).slice(idx);
+        invoice.pdf_url = '/' + rel.replace(/^\/+/, '');
+      }
+    } catch (_) {}
+  }
 
   // Get invoice items
   const itemsResult = await db.query(

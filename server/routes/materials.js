@@ -60,7 +60,16 @@ router.get('/project/:projectId', async (req, res) => {
       [projectId]
     );
 
-    res.json({ materials: result.rows });
+    // Convert decimal values to numbers
+    const materials = result.rows.map(material => ({
+      ...material,
+      quantity: parseFloat(material.quantity) || 0,
+      unit_cost: parseFloat(material.unit_cost) || 0,
+      total_cost: parseFloat(material.total_cost) || 0,
+      receipt_count: parseInt(material.receipt_count) || 0
+    }));
+
+    res.json({ materials });
 
   } catch (error) {
     console.error('Get project materials error:', error);
@@ -128,9 +137,17 @@ router.post('/', [
       [project_id, description, quantity, unit_cost, total_cost, supplier || null, purchase_date || null, notes || null, req.user.userId]
     );
 
+    // Convert decimal values to numbers
+    const material = {
+      ...result.rows[0],
+      quantity: parseFloat(result.rows[0].quantity) || 0,
+      unit_cost: parseFloat(result.rows[0].unit_cost) || 0,
+      total_cost: parseFloat(result.rows[0].total_cost) || 0
+    };
+
     res.status(201).json({
       message: 'Material entry created successfully',
-      material: result.rows[0]
+      material
     });
 
   } catch (error) {
@@ -240,9 +257,17 @@ router.put('/:id', [
       return res.status(404).json({ message: 'Material not found' });
     }
 
+    // Convert decimal values to numbers
+    const material = {
+      ...result.rows[0],
+      quantity: parseFloat(result.rows[0].quantity) || 0,
+      unit_cost: parseFloat(result.rows[0].unit_cost) || 0,
+      total_cost: parseFloat(result.rows[0].total_cost) || 0
+    };
+
     res.json({
       message: 'Material updated successfully',
-      material: result.rows[0]
+      material
     });
 
   } catch (error) {

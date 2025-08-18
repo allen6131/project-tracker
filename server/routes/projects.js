@@ -132,6 +132,10 @@ router.post('/', requireAdmin, [
     .optional()
     .isIn(['bidding', 'started', 'active', 'done'])
     .withMessage('Status must be one of: bidding, started, active, done'),
+  body('project_type')
+    .optional()
+    .isIn(['custom-work', 'service-call'])
+    .withMessage('Project type must be either "custom-work" or "service-call"'),
   body('customer_id')
     .optional()
     .custom((value) => {
@@ -156,7 +160,7 @@ router.post('/', requireAdmin, [
       });
     }
 
-    const { name, description = '', address = '', master_permit_number = '', electrical_sub_permit = '', status = 'bidding', customer_id, main_technician_id } = req.body;
+    const { name, description = '', address = '', master_permit_number = '', electrical_sub_permit = '', status = 'bidding', project_type = 'custom-work', customer_id, main_technician_id } = req.body;
 
     // Check if project name already exists
     const existingProject = await req.app.locals.db.query(
@@ -192,8 +196,8 @@ router.post('/', requireAdmin, [
 
     // Create project
     const result = await req.app.locals.db.query(
-      'INSERT INTO projects (name, description, address, master_permit_number, electrical_sub_permit, status, customer_id, main_technician_id, created_by) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *',
-      [name, description, address || null, master_permit_number || null, electrical_sub_permit || null, status, customer_id || null, main_technician_id || null, req.user.userId]
+      'INSERT INTO projects (name, description, address, master_permit_number, electrical_sub_permit, status, project_type, customer_id, main_technician_id, created_by) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *',
+      [name, description, address || null, master_permit_number || null, electrical_sub_permit || null, status, project_type, customer_id || null, main_technician_id || null, req.user.userId]
     );
 
     const projectId = result.rows[0].id;
@@ -368,6 +372,10 @@ router.put('/:id', requireAdmin, [
     .optional()
     .isIn(['bidding', 'started', 'active', 'done'])
     .withMessage('Status must be one of: bidding, started, active, done'),
+  body('project_type')
+    .optional()
+    .isIn(['custom-work', 'service-call'])
+    .withMessage('Project type must be either "custom-work" or "service-call"'),
   body('customer_id')
     .optional()
     .custom((value) => {
@@ -399,7 +407,7 @@ router.put('/:id', requireAdmin, [
     }
 
     const updates = {};
-    const allowedFields = ['name', 'description', 'address', 'master_permit_number', 'electrical_sub_permit', 'status', 'customer_id', 'main_technician_id'];
+    const allowedFields = ['name', 'description', 'address', 'master_permit_number', 'electrical_sub_permit', 'status', 'project_type', 'customer_id', 'main_technician_id'];
     
     allowedFields.forEach(field => {
       if (req.body[field] !== undefined) {

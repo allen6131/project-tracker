@@ -105,13 +105,24 @@ class PDFService {
       
       // Additional args for Heroku
       if (process.env.DYNO) {
-        launchOptions.args.push('--single-process');
-        console.log('Running on Heroku, added single-process flag');
+        launchOptions.args.push(
+          '--single-process',
+          '--disable-extensions',
+          '--disable-plugins',
+          '--disable-web-security',
+          '--disable-features=TranslateUI',
+          '--disable-ipc-flooding-protection'
+        );
+        console.log('Running on Heroku, added additional stability flags');
       }
       
       browser = await puppeteer.launch(launchOptions);
       
       const page = await browser.newPage();
+      
+      // Ensure page is fully ready before setting content
+      await page.goto('about:blank');
+      await page.waitForTimeout(100); // Small delay to ensure page is ready
       
       // Set a timeout for the page operations
       page.setDefaultTimeout(30000);
@@ -194,13 +205,24 @@ class PDFService {
       
       // Additional args for Heroku
       if (process.env.DYNO) {
-        launchOptions.args.push('--single-process');
-        console.log('Running on Heroku, added single-process flag');
+        launchOptions.args.push(
+          '--single-process',
+          '--disable-extensions',
+          '--disable-plugins',
+          '--disable-web-security',
+          '--disable-features=TranslateUI',
+          '--disable-ipc-flooding-protection'
+        );
+        console.log('Running on Heroku, added additional stability flags');
       }
       
       browser = await puppeteer.launch(launchOptions);
       
       const page = await browser.newPage();
+      
+      // Ensure page is fully ready before setting content
+      await page.goto('about:blank');
+      await page.waitForTimeout(100); // Small delay to ensure page is ready
       
       const html = this.generateInvoiceHTML(invoice, companyProfile);
       await page.setContent(html, { waitUntil: 'networkidle0' });
@@ -249,7 +271,10 @@ class PDFService {
     const formatDate = (dateString) => {
       if (!dateString) return 'N/A';
       try {
-        return new Date(dateString).toLocaleDateString('en-US', {
+        const ymd = String(dateString).split('T')[0];
+        const [y, m, d] = ymd.split('-').map(Number);
+        const date = y && m && d ? new Date(y, m - 1, d) : new Date(dateString);
+        return date.toLocaleDateString('en-US', {
           year: 'numeric',
           month: 'long',
           day: 'numeric'
@@ -269,10 +294,33 @@ class PDFService {
         .replace(/'/g, '&#39;');
     };
 
-    // Generate logo HTML
-    const logoHtml = companyProfile.logo_url ? 
-      `<img src="${process.env.BASE_URL || 'http://localhost:5000'}${companyProfile.logo_url}" alt="${escapeHtml(companyProfile.company_name)} Logo" style="max-height: 60px; max-width: 200px; margin-bottom: 10px;">` :
-      `<div class="company-name">${escapeHtml(companyProfile.company_name)}</div>`;
+    // Generate logo HTML (prefer embedding as data URI to avoid external fetch issues)
+    const buildLogoTag = () => {
+      try {
+        if (companyProfile.logo_path) {
+          const absPath = path.isAbsolute(companyProfile.logo_path)
+            ? companyProfile.logo_path
+            : path.join(__dirname, '..', companyProfile.logo_path);
+          if (fs.existsSync(absPath)) {
+            const ext = path.extname(absPath).toLowerCase().replace('.', '') || 'png';
+            const mime = ext === 'svg' ? 'image/svg+xml' : `image/${ext}`;
+            const data = fs.readFileSync(absPath);
+            const b64 = data.toString('base64');
+            return `<img src="data:${mime};base64,${b64}" alt="${escapeHtml(companyProfile.company_name)} Logo" style="max-height: 60px; max-width: 200px; margin-bottom: 10px;"/>`;
+          }
+        }
+        if (companyProfile.logo_url) {
+          const base = (process.env.BASE_URL || config.BASE_URL || '').replace(/\/$/, '');
+          const url = base ? `${base}${companyProfile.logo_url}` : companyProfile.logo_url;
+          return `<img src="${url}" alt="${escapeHtml(companyProfile.company_name)} Logo" style="max-height: 60px; max-width: 200px; margin-bottom: 10px;"/>`;
+        }
+      } catch (_) {
+        // ignore and fall back to text
+      }
+      return `<div class="company-name">${escapeHtml(companyProfile.company_name)}</div>`;
+    };
+
+    const logoHtml = buildLogoTag();
 
     // Generate company contact information
     const generateCompanyAddress = () => {
@@ -498,6 +546,24 @@ class PDFService {
           </div>
         ` : ''}
 
+        <div class="signature-section" style="margin-top: 30px;">
+          <h3 style="margin: 0 0 10px 0; color: #374151; font-size: 16px;">Customer Acknowledgment</h3>
+          <div class="signature-row" style="display: flex; justify-content: space-between; gap: 16px;">
+            <div class="sig-field" style="flex: 1;">
+              <div style="font-size: 12px; color: #6b7280; margin-bottom: 6px;">Customer Signature</div>
+              <div style="border-bottom: 1px solid #d1d5db; height: 24px;"></div>
+            </div>
+            <div class="sig-field" style="flex: 1;">
+              <div style="font-size: 12px; color: #6b7280; margin-bottom: 6px;">Printed Name</div>
+              <div style="border-bottom: 1px solid #d1d5db; height: 24px;"></div>
+            </div>
+            <div class="sig-field" style="flex: 0.6;">
+              <div style="font-size: 12px; color: #6b7280; margin-bottom: 6px;">Date</div>
+              <div style="border-bottom: 1px solid #d1d5db; height: 24px;"></div>
+            </div>
+          </div>
+        </div>
+
         <div class="footer">
           <p>${escapeHtml(companyProfile.footer_text || 'Thank you for considering our services. If you have any questions about this estimate, please don\'t hesitate to contact us.')}</p>
           <p>&copy; ${new Date().getFullYear()} ${escapeHtml(companyProfile.company_name)}. All rights reserved.</p>
@@ -516,11 +582,19 @@ class PDFService {
     };
 
     const formatDate = (dateString) => {
-      return new Date(dateString).toLocaleDateString('en-US', {
-        year: 'numeric',
-        month: 'long',
-        day: 'numeric'
-      });
+      if (!dateString) return 'N/A';
+      try {
+        const ymd = String(dateString).split('T')[0];
+        const [y, m, d] = ymd.split('-').map(Number);
+        const date = y && m && d ? new Date(y, m - 1, d) : new Date(dateString);
+        return date.toLocaleDateString('en-US', {
+          year: 'numeric',
+          month: 'long',
+          day: 'numeric'
+        });
+      } catch (error) {
+        return 'Invalid Date';
+      }
     };
 
     const escapeHtml = (text) => {
@@ -810,6 +884,24 @@ class PDFService {
           </div>
         ` : ''}
 
+        <div class="signature-section" style="margin-top: 30px;">
+          <h3 style="margin: 0 0 10px 0; color: #374151; font-size: 16px;">Customer Acknowledgment</h3>
+          <div class="signature-row" style="display: flex; justify-content: space-between; gap: 16px;">
+            <div class="sig-field" style="flex: 1;">
+              <div style="font-size: 12px; color: #6b7280; margin-bottom: 6px;">Customer Signature</div>
+              <div style="border-bottom: 1px solid #d1d5db; height: 24px;"></div>
+            </div>
+            <div class="sig-field" style="flex: 1;">
+              <div style="font-size: 12px; color: #6b7280; margin-bottom: 6px;">Printed Name</div>
+              <div style="border-bottom: 1px solid #d1d5db; height: 24px;"></div>
+            </div>
+            <div class="sig-field" style="flex: 0.6;">
+              <div style="font-size: 12px; color: #6b7280; margin-bottom: 6px;">Date</div>
+              <div style="border-bottom: 1px solid #d1d5db; height: 24px;"></div>
+            </div>
+          </div>
+        </div>
+
         <div class="footer">
           <p>${escapeHtml(companyProfile.footer_text || 'Thank you for your business!')}</p>
           <p>&copy; ${new Date().getFullYear()} ${escapeHtml(companyProfile.company_name)}. All rights reserved.</p>
@@ -860,13 +952,24 @@ class PDFService {
       
       // Additional args for Heroku
       if (process.env.DYNO) {
-        launchOptions.args.push('--single-process');
-        console.log('Running on Heroku, added single-process flag');
+        launchOptions.args.push(
+          '--single-process',
+          '--disable-extensions',
+          '--disable-plugins',
+          '--disable-web-security',
+          '--disable-features=TranslateUI',
+          '--disable-ipc-flooding-protection'
+        );
+        console.log('Running on Heroku, added additional stability flags');
       }
       
       browser = await puppeteer.launch(launchOptions);
       
       const page = await browser.newPage();
+      
+      // Ensure page is fully ready before setting content
+      await page.goto('about:blank');
+      await page.waitForTimeout(100); // Small delay to ensure page is ready
       
       // Set a timeout for the page operations
       page.setDefaultTimeout(30000);
@@ -915,6 +1018,211 @@ class PDFService {
     }
   }
 
+  static async generateRFIPDF(rfi, db) {
+    let browser;
+    try {
+      const companyProfile = await this.getCompanyProfile(db);
+      const launchOptions = {
+        headless: 'new',
+        args: [
+          '--no-sandbox',
+          '--disable-setuid-sandbox',
+          '--disable-dev-shm-usage',
+          '--disable-accelerated-2d-canvas',
+          '--disable-gpu',
+          '--no-first-run',
+          '--no-zygote',
+          '--disable-background-timer-throttling',
+          '--disable-backgrounding-occluded-windows',
+          '--disable-renderer-backgrounding'
+        ]
+      };
+      if (process.env.GOOGLE_CHROME_BIN) {
+        launchOptions.executablePath = process.env.GOOGLE_CHROME_BIN;
+      } else if (process.env.PUPPETEER_EXECUTABLE_PATH) {
+        launchOptions.executablePath = process.env.PUPPETEER_EXECUTABLE_PATH;
+      }
+      if (process.env.DYNO) {
+        launchOptions.args.push(
+          '--single-process',
+          '--disable-extensions',
+          '--disable-plugins',
+          '--disable-web-security',
+          '--disable-features=TranslateUI',
+          '--disable-ipc-flooding-protection'
+        );
+      }
+
+      browser = await puppeteer.launch(launchOptions);
+      const page = await browser.newPage();
+      await page.goto('about:blank');
+      await page.waitForTimeout(100);
+
+      const html = this.generateRFIHTML(rfi, companyProfile);
+      await page.setContent(html, { waitUntil: 'networkidle0' });
+      const pdfBuffer = await page.pdf({
+        format: 'A4',
+        printBackground: true,
+        margin: { top: '20px', right: '20px', bottom: '20px', left: '20px' }
+      });
+      return pdfBuffer;
+    } catch (error) {
+      console.error('Error generating RFI PDF:', error);
+      throw new Error('Failed to generate RFI PDF');
+    } finally {
+      if (browser) {
+        await browser.close();
+      }
+    }
+  }
+
+  static generateRFIHTML(rfi, companyProfile) {
+    const escapeHtml = (text) => {
+      if (!text) return '';
+      return text.toString()
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    };
+
+    const formatDate = (dateString) => {
+      if (!dateString) return 'N/A';
+      try {
+        const ymd = String(dateString).split('T')[0];
+        const [y, m, d] = ymd.split('-').map(Number);
+        const date = y && m && d ? new Date(y, m - 1, d) : new Date(dateString);
+        return date.toLocaleDateString('en-US', {
+          year: 'numeric', month: 'long', day: 'numeric'
+        });
+      } catch (e) {
+        return dateString;
+      }
+    };
+
+    const logoHtml = companyProfile.logo_url ? 
+      `<img src="${process.env.BASE_URL || 'http://localhost:5000'}${companyProfile.logo_url}" alt="${escapeHtml(companyProfile.company_name)} Logo" style="max-height: 60px; max-width: 200px; margin-bottom: 10px;">` :
+      `<div class="company-name">${escapeHtml(companyProfile.company_name)}</div>`;
+
+    const headerContacts = [
+      companyProfile.phone ? `<strong>Phone:</strong> ${escapeHtml(companyProfile.phone)}` : '',
+      companyProfile.email ? `<strong>Email:</strong> ${escapeHtml(companyProfile.email)}` : '',
+      companyProfile.website ? `<strong>Website:</strong> ${escapeHtml(companyProfile.website)}` : ''
+    ].filter(Boolean).join('<br>');
+
+    return `
+      <!DOCTYPE html>
+      <html lang="en">
+      <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>RFI #${rfi.id}</title>
+        <style>
+          body { font-family: 'Arial', sans-serif; margin: 0; padding: 20px; color: #333; line-height: 1.6; }
+          .header { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 20px; padding-bottom: 12px; border-bottom: 2px solid #3B82F6; }
+          .document-title-section { text-align: center; flex: 1; }
+          .document-title { font-size: 24px; font-weight: bold; color: #1f2937; margin-bottom: 6px; }
+          .rfi-number { font-size: 16px; color: #6b7280; }
+          .company-info { flex: 1; }
+          .company-name { font-size: 28px; font-weight: bold; color: #3B82F6; margin-bottom: 8px; }
+          .company-contacts { font-size: 12px; color: #6b7280; }
+          .info-section { display: flex; justify-content: space-between; gap: 16px; margin: 20px 0; }
+          .box { width: 48%; background-color: #f8fafc; padding: 12px 14px; border-radius: 8px; }
+          .box h3 { margin: 0 0 8px 0; color: #3B82F6; font-size: 16px; }
+          .field-row { display: flex; justify-content: space-between; gap: 12px; margin-top: 8px; }
+          .field { flex: 1; }
+          .label { font-size: 12px; color: #6b7280; margin-bottom: 4px; }
+          .value { font-size: 14px; color: #111827; }
+          .section { margin: 16px 0; }
+          .section h3 { margin: 0 0 8px 0; color: #1f2937; font-size: 16px; }
+          .message { background: #ffffff; border-left: 4px solid #3B82F6; padding: 12px; border-radius: 6px; white-space: pre-wrap; }
+          .response-needed { background: #FEF3C7; border: 1px solid #F59E0B; padding: 12px; border-radius: 6px; margin-top: 12px; }
+          .signature-section { margin-top: 24px; }
+          .signature-row { display: flex; justify-content: space-between; gap: 16px; }
+          .sig-field { flex: 1; }
+          .sig-label { font-size: 12px; color: #6b7280; margin-bottom: 6px; }
+          .sig-line { border-bottom: 1px solid #d1d5db; height: 24px; }
+          .footer { text-align: center; margin-top: 24px; padding-top: 10px; border-top: 1px solid #e5e7eb; color: #6b7280; font-size: 12px; }
+        </style>
+      </head>
+      <body>
+        <div class="header">
+          <div class="company-info">
+            ${logoHtml}
+            ${headerContacts ? `<div class="company-contacts">${headerContacts}</div>` : ''}
+          </div>
+          <div class="document-title-section">
+            <div class="document-title">Request for Information</div>
+            <div class="rfi-number">RFI #${rfi.id}</div>
+          </div>
+        </div>
+
+        <div class="info-section">
+          <div class="box">
+            <h3>Project Information</h3>
+            <div class="field"><div class="label">Project</div><div class="value">${escapeHtml(rfi.project_name || '')}</div></div>
+            ${rfi.project_address ? `<div class="field"><div class="label">Address</div><div class="value">${escapeHtml(rfi.project_address)}</div></div>` : ''}
+            <div class="field-row">
+              <div class="field"><div class="label">Customer</div><div class="value">${escapeHtml(rfi.customer_name || 'N/A')}</div></div>
+              <div class="field"><div class="label">Date</div><div class="value">${formatDate(rfi.created_at)}</div></div>
+            </div>
+          </div>
+          <div class="box">
+            <h3>RFI Details</h3>
+            <div class="field"><div class="label">Subject</div><div class="value">${escapeHtml(rfi.subject)}</div></div>
+            <div class="field-row">
+              <div class="field"><div class="label">Priority</div><div class="value">${escapeHtml((rfi.priority || '').toUpperCase())}</div></div>
+              ${rfi.response_needed_by ? `<div class="field"><div class="label">Response Needed By</div><div class="value">${formatDate(rfi.response_needed_by)}</div></div>` : ''}
+            </div>
+            <div class="field-row">
+              <div class="field"><div class="label">From</div><div class="value">${escapeHtml(rfi.sent_by_username || rfi.sender_name || '')}</div></div>
+              <div class="field"><div class="label">To</div><div class="value">${escapeHtml(((rfi.first_name || '') + ' ' + (rfi.last_name || '')).trim())}</div></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="section">
+          <h3>Request</h3>
+          <div class="message">${escapeHtml(rfi.message)}</div>
+        </div>
+
+        ${rfi.response_needed_by ? `
+          <div class="response-needed">
+            <strong>Response Requested By:</strong> ${formatDate(rfi.response_needed_by)}
+          </div>
+        ` : ''}
+
+        <div class="section" style="margin-top: 20px;">
+          <h3>Response (for recipient use)</h3>
+          <div class="message" style="min-height: 120px;"></div>
+        </div>
+
+        <div class="signature-section">
+          <div class="signature-row">
+            <div class="sig-field">
+              <div class="sig-label">Responder Signature</div>
+              <div class="sig-line"></div>
+            </div>
+            <div class="sig-field">
+              <div class="sig-label">Printed Name</div>
+              <div class="sig-line"></div>
+            </div>
+            <div class="sig-field" style="flex: 0.6;">
+              <div class="sig-label">Date</div>
+              <div class="sig-line"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="footer">
+          <p>&copy; ${new Date().getFullYear()} ${escapeHtml(companyProfile.company_name)}. All rights reserved.</p>
+        </div>
+      </body>
+      </html>
+    `;
+  }
+
   static generateChangeOrderHTML(changeOrder, companyProfile) {
     const formatCurrency = (amount) => {
       const numAmount = parseFloat(amount) || 0;
@@ -927,7 +1235,10 @@ class PDFService {
     const formatDate = (dateString) => {
       if (!dateString) return 'N/A';
       try {
-        return new Date(dateString).toLocaleDateString('en-US', {
+        const ymd = String(dateString).split('T')[0];
+        const [y, m, d] = ymd.split('-').map(Number);
+        const date = y && m && d ? new Date(y, m - 1, d) : new Date(dateString);
+        return date.toLocaleDateString('en-US', {
           year: 'numeric',
           month: 'long',
           day: 'numeric'
@@ -1277,6 +1588,24 @@ class PDFService {
             <p>${escapeHtml(changeOrder.notes)}</p>
           </div>
         ` : ''}
+
+        <div class="signature-section" style="margin-top: 30px;">
+          <h3 style="margin: 0 0 10px 0; color: #374151; font-size: 16px;">Customer Acknowledgment</h3>
+          <div class="signature-row" style="display: flex; justify-content: space-between; gap: 16px;">
+            <div class="sig-field" style="flex: 1;">
+              <div style="font-size: 12px; color: #6b7280; margin-bottom: 6px;">Customer Signature</div>
+              <div style="border-bottom: 1px solid #d1d5db; height: 24px;"></div>
+            </div>
+            <div class="sig-field" style="flex: 1;">
+              <div style="font-size: 12px; color: #6b7280; margin-bottom: 6px;">Printed Name</div>
+              <div style="border-bottom: 1px solid #d1d5db; height: 24px;"></div>
+            </div>
+            <div class="sig-field" style="flex: 0.6;">
+              <div style="font-size: 12px; color: #6b7280; margin-bottom: 6px;">Date</div>
+              <div style="border-bottom: 1px solid #d1d5db; height: 24px;"></div>
+            </div>
+          </div>
+        </div>
 
         <div class="footer">
           <p>This change order represents additional work beyond the original project scope and will affect the project timeline and total cost.</p>

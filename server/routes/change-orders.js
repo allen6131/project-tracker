@@ -437,12 +437,55 @@ router.post('/:id/send-email', [
 // Helper function to generate change order number
 async function generateChangeOrderNumber(db) {
   const year = new Date().getFullYear();
-  const result = await db.query(
-    'SELECT COUNT(*) as count FROM change_orders WHERE EXTRACT(YEAR FROM created_at) = $1',
-    [year]
-  );
-  const count = parseInt(result.rows[0].count);
-  return `CO-${year}-${String(count + 1).padStart(4, '0')}`;
+  const maxRetries = 5;
+  
+  for (let attempt = 0; attempt < maxRetries; attempt++) {
+    try {
+      // Find the highest change order number for the current year
+      const result = await db.query(
+        `SELECT change_order_number FROM change_orders 
+         WHERE change_order_number LIKE $1 
+         ORDER BY change_order_number DESC 
+         LIMIT 1`,
+        [`CO-${year}-%`]
+      );
+      
+      let nextNumber = 1;
+      
+      if (result.rows.length > 0) {
+        // Extract the number from the last change order number (e.g., "CO-2024-0015" -> 15)
+        const lastChangeOrderNumber = result.rows[0].change_order_number;
+        const lastNumberPart = lastChangeOrderNumber.split('-')[2];
+        if (lastNumberPart && !isNaN(parseInt(lastNumberPart))) {
+          nextNumber = parseInt(lastNumberPart) + 1;
+        }
+      }
+      
+      const candidateNumber = `CO-${year}-${String(nextNumber).padStart(4, '0')}`;
+      
+      // Check if this number already exists (handles race conditions)
+      const existsCheck = await db.query(
+        'SELECT id FROM change_orders WHERE change_order_number = $1',
+        [candidateNumber]
+      );
+      
+      if (existsCheck.rows.length === 0) {
+        return candidateNumber;
+      }
+      
+      // If number exists, wait a bit and retry
+      await new Promise(resolve => setTimeout(resolve, 10 * (attempt + 1)));
+      
+    } catch (error) {
+      console.error(`Change order number generation attempt ${attempt + 1} failed:`, error);
+      if (attempt === maxRetries - 1) {
+        throw error;
+      }
+      await new Promise(resolve => setTimeout(resolve, 50 * (attempt + 1)));
+    }
+  }
+  
+  throw new Error('Failed to generate unique change order number after multiple attempts');
 }
 
 // Helper function to get change order with items

@@ -96,8 +96,15 @@ router.get('/', authenticateToken, [
 
     const totalPages = Math.ceil(totalServices / limit);
 
+    // Convert decimal values to numbers
+    const services = result.rows.map(service => ({
+      ...service,
+      standard_rate: parseFloat(service.standard_rate) || 0,
+      cost: parseFloat(service.cost) || 0
+    }));
+
     res.json({
-      services: result.rows,
+      services,
       pagination: {
         currentPage: page,
         totalPages,
@@ -165,7 +172,14 @@ router.get('/:id', authenticateToken, async (req, res) => {
       return res.status(404).json({ message: 'Service not found' });
     }
 
-    res.json({ service: result.rows[0] });
+    // Convert decimal values to numbers
+    const service = {
+      ...result.rows[0],
+      standard_rate: parseFloat(result.rows[0].standard_rate) || 0,
+      cost: parseFloat(result.rows[0].cost) || 0
+    };
+
+    res.json({ service });
   } catch (error) {
     console.error('Error fetching service:', error);
     res.status(500).json({ message: 'Internal server error' });
@@ -210,9 +224,16 @@ router.post('/', authenticateToken, requireAdmin, [
       req.user.userId
     ]);
 
+    // Convert decimal values to numbers
+    const service = {
+      ...result.rows[0],
+      standard_rate: parseFloat(result.rows[0].standard_rate) || 0,
+      cost: parseFloat(result.rows[0].cost) || 0
+    };
+
     res.status(201).json({
       message: 'Service created successfully',
-      service: result.rows[0]
+      service
     });
   } catch (error) {
     console.error('Error creating service:', error);
@@ -322,9 +343,16 @@ router.put('/:id', authenticateToken, requireAdmin, [
 
     const result = await req.app.locals.db.query(updateQuery, queryParams);
 
+    // Convert decimal values to numbers
+    const service = {
+      ...result.rows[0],
+      standard_rate: parseFloat(result.rows[0].standard_rate) || 0,
+      cost: parseFloat(result.rows[0].cost) || 0
+    };
+
     res.json({
       message: 'Service updated successfully',
-      service: result.rows[0]
+      service
     });
   } catch (error) {
     console.error('Error updating service:', error);

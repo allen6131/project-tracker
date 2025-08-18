@@ -777,6 +777,66 @@ const createRfisTable = async () => {
 };
 
 // Create company_profiles table
+const addProjectTypeColumn = async () => {
+  try {
+    console.log('Checking project_type column...');
+    
+    // Check if column already exists
+    const checkColumn = await pool.query(`
+      SELECT column_name 
+      FROM information_schema.columns 
+      WHERE table_name = 'projects' 
+      AND column_name = 'project_type'
+    `);
+    
+    if (checkColumn.rows.length > 0) {
+      console.log('project_type column already exists, skipping...');
+      return;
+    }
+    
+    // Add project_type column with default value 'custom-work'
+    await pool.query(`
+      ALTER TABLE projects 
+      ADD COLUMN project_type VARCHAR(50) DEFAULT 'custom-work'
+    `);
+    
+    console.log('project_type column added successfully');
+    
+    // Update existing projects to have the default value
+    await pool.query(`
+      UPDATE projects 
+      SET project_type = 'custom-work' 
+      WHERE project_type IS NULL
+    `);
+    
+    console.log('Existing projects updated with default project_type');
+    
+    // Check if constraint already exists before adding
+    const checkConstraint = await pool.query(`
+      SELECT constraint_name 
+      FROM information_schema.table_constraints 
+      WHERE table_name = 'projects' 
+      AND constraint_name = 'check_project_type'
+    `);
+    
+    if (checkConstraint.rows.length === 0) {
+      // Add check constraint to ensure only valid values
+      await pool.query(`
+        ALTER TABLE projects 
+        ADD CONSTRAINT check_project_type 
+        CHECK (project_type IN ('custom-work', 'service-call'))
+      `);
+      console.log('Check constraint added for project_type');
+    } else {
+      console.log('Check constraint for project_type already exists');
+    }
+    
+  } catch (error) {
+    console.error('Error adding project_type column:', error);
+    throw error;
+  }
+};
+
 const createCompanyProfilesTable = async () => {
   try {
     console.log('Creating company_profiles table...');
@@ -850,6 +910,7 @@ const updateDatabase = async () => {
     await createProjectCommentsTable();
     await createRfisTable();
     await createCompanyProfilesTable();
+    await addProjectTypeColumn();
     
     console.log('Database update completed successfully');
     process.exit(0);

@@ -117,7 +117,51 @@ router.put('/', requireAdmin, upload.single('logo'), [
     .optional()
     .trim()
     .isLength({ max: 1000 })
-    .withMessage('Footer text must not exceed 1000 characters')
+    .withMessage('Footer text must not exceed 1000 characters'),
+  body('custom_statuses')
+    .optional()
+    .custom((value) => {
+      // Parse JSON if it's a string
+      let statuses;
+      if (typeof value === 'string') {
+        try {
+          statuses = JSON.parse(value);
+        } catch (e) {
+          throw new Error('Custom statuses must be valid JSON');
+        }
+      } else {
+        statuses = value;
+      }
+      
+      // Must be an array
+      if (!Array.isArray(statuses)) {
+        throw new Error('Custom statuses must be an array');
+      }
+      
+      // Must have at least one status
+      if (statuses.length === 0) {
+        throw new Error('At least one custom status is required');
+      }
+      
+      // Each status must be a non-empty string
+      for (let status of statuses) {
+        if (typeof status !== 'string' || status.trim().length === 0) {
+          throw new Error('Each status must be a non-empty string');
+        }
+        if (status.length > 50) {
+          throw new Error('Each status must be 50 characters or less');
+        }
+      }
+      
+      // No duplicate statuses (case-insensitive)
+      const lowercaseStatuses = statuses.map(s => s.toLowerCase());
+      if (new Set(lowercaseStatuses).size !== statuses.length) {
+        throw new Error('Duplicate statuses are not allowed');
+      }
+      
+      return true;
+    })
+    .withMessage('Invalid custom statuses')
 ], async (req, res) => {
   try {
     const errors = validationResult(req);
@@ -160,6 +204,25 @@ router.put('/', requireAdmin, upload.single('logo'), [
         updates[field] = req.body[field];
       }
     });
+
+    // Handle custom_statuses separately (needs JSON conversion)
+    if (req.body.custom_statuses !== undefined) {
+      let statuses = req.body.custom_statuses;
+      
+      // Parse JSON if it's a string
+      if (typeof statuses === 'string') {
+        try {
+          statuses = JSON.parse(statuses);
+        } catch (e) {
+          return res.status(400).json({ 
+            message: 'Invalid custom_statuses JSON format' 
+          });
+        }
+      }
+      
+      // Store as JSONB in database
+      updates.custom_statuses = JSON.stringify(statuses);
+    }
 
     // Handle logo upload
     if (req.file) {
@@ -207,6 +270,28 @@ router.put('/', requireAdmin, upload.single('logo'), [
       fs.unlinkSync(req.file.path);
     }
     
+    res.status(500).json({ message: 'Internal server error' });
+  }
+});
+
+// GET /api/company-profile/statuses - Get available project statuses
+router.get('/statuses', async (req, res) => {
+  try {
+    const result = await req.app.locals.db.query(
+      'SELECT custom_statuses FROM company_profiles ORDER BY id DESC LIMIT 1'
+    );
+    
+    let statuses;
+    if (result.rows.length === 0 || !result.rows[0].custom_statuses) {
+      // Return default statuses if no company profile or custom statuses
+      statuses = ['bidding', 'started', 'active', 'done'];
+    } else {
+      statuses = result.rows[0].custom_statuses;
+    }
+    
+    res.json({ statuses });
+  } catch (error) {
+    console.error('Get project statuses error:', error);
     res.status(500).json({ message: 'Internal server error' });
   }
 });
