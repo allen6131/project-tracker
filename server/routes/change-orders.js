@@ -251,8 +251,8 @@ router.put('/:id', [
     .withMessage('Title must be between 1 and 255 characters'),
   body('status')
     .optional()
-    .isIn(['draft', 'sent', 'approved', 'rejected', 'cancelled'])
-    .withMessage('Status must be one of: draft, sent, approved, rejected, cancelled')
+    .isIn(['draft', 'sent', 'approved', 'rejected', 'cancelled', 'paid'])
+    .withMessage('Status must be one of: draft, sent, approved, rejected, cancelled, paid')
 ], async (req, res) => {
   try {
     const errors = validationResult(req);
@@ -273,7 +273,8 @@ router.put('/:id', [
     const allowedFields = [
       'title', 'description', 'status', 'customer_name', 'customer_email', 
       'customer_phone', 'customer_address', 'reason', 'justification', 
-      'tax_rate', 'requested_date', 'approved_date', 'notes'
+      'tax_rate', 'requested_date', 'approved_date', 'notes',
+      'payment_status', 'payment_method', 'paid_date', 'payment_intent_id', 'stripe_session_id'
     ];
     
     allowedFields.forEach(field => {
@@ -285,6 +286,11 @@ router.put('/:id', [
     // Auto-set approved_date when status becomes 'approved'
     if (updates.status === 'approved' && !updates.approved_date) {
       updates.approved_date = new Date().toISOString().split('T')[0];
+    }
+
+    // Auto-set paid_date when status becomes 'paid'
+    if (updates.status === 'paid' && !updates.paid_date) {
+      updates.paid_date = new Date().toISOString().split('T')[0];
     }
 
     if (Object.keys(updates).length === 0) {
@@ -697,6 +703,90 @@ router.get('/:id/download', async (req, res) => {
 
   } catch (error) {
     console.error('Download change order PDF error:', error);
+    res.status(500).json({ message: 'Internal server error' });
+  }
+});
+
+// POST /api/change-orders/:id/mark-paid - Mark change order as paid
+router.post('/:id/mark-paid', [
+  body('payment_method')
+    .optional()
+    .trim()
+    .isLength({ min: 1, max: 50 })
+    .withMessage('Payment method must be between 1 and 50 characters'),
+  body('payment_notes')
+    .optional()
+    .trim()
+    .isLength({ max: 500 })
+    .withMessage('Payment notes must not exceed 500 characters')
+], async (req, res) => {
+  try {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({
+        message: 'Validation failed',
+        errors: errors.array()
+      });
+    }
+
+    const changeOrderId = parseInt(req.params.id);
+    
+    if (isNaN(changeOrderId)) {
+      return res.status(400).json({ message: 'Invalid change order ID' });
+    }
+
+    const { payment_method = 'manual', payment_notes } = req.body;
+
+    // Check if change order exists and is approved
+    const changeOrderResult = await req.app.locals.db.query(
+      'SELECT id, status, change_order_number FROM change_orders WHERE id = $1',
+      [changeOrderId]
+    );
+
+    if (changeOrderResult.rows.length === 0) {
+      return res.status(404).json({ message: 'Change order not found' });
+    }
+
+    const changeOrder = changeOrderResult.rows[0];
+
+    if (changeOrder.status === 'paid') {
+      return res.status(400).json({ message: 'Change order is already marked as paid' });
+    }
+
+    if (changeOrder.status !== 'approved') {
+      return res.status(400).json({ 
+        message: 'Change order must be approved before it can be marked as paid',
+        current_status: changeOrder.status
+      });
+    }
+
+    // Mark as paid
+    const updateResult = await req.app.locals.db.query(
+      `UPDATE change_orders 
+       SET status = 'paid', 
+           payment_status = 'succeeded', 
+           payment_method = $1,
+           paid_date = CURRENT_DATE,
+           updated_at = CURRENT_TIMESTAMP,
+           notes = CASE 
+             WHEN notes IS NULL OR notes = '' THEN $2
+             WHEN $2 IS NULL OR $2 = '' THEN notes
+             ELSE notes || E'\\n\\nPayment: ' || $2
+           END
+       WHERE id = $3 
+       RETURNING *`,
+      [payment_method, payment_notes, changeOrderId]
+    );
+
+    const updatedChangeOrder = await getChangeOrderWithItems(req.app.locals.db, changeOrderId);
+
+    res.json({
+      message: `Change order ${changeOrder.change_order_number} marked as paid successfully`,
+      changeOrder: updatedChangeOrder
+    });
+
+  } catch (error) {
+    console.error('Mark change order as paid error:', error);
     res.status(500).json({ message: 'Internal server error' });
   }
 });
